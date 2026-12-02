@@ -98,7 +98,9 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install coveralls tox tox-gh-actions
+        # tox-gh-actions >= 3.5.1 guards the _PLACE_HOLDER import that
+        # tox 4.67.14 removed; 3.5.0 crashes at startup with new tox.
+        python -m pip install coveralls tox "tox-gh-actions>=3.5.1"
     - name: Test with tox for non Jython only
       run: tox
       env:
@@ -122,6 +124,55 @@ jobs:
         report_title: "JUnit Test Report (Python ${{ matrix.python-version }})"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-py${{ matrix.python-version }}
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
+    - name: Capture service container logs
+      # Service containers (postgres/mysql) run on the runner's docker
+      # daemon; their logs are NOT part of the job log. When tests fail
+      # on connection errors, the DB-side log is the only way to tell
+      # "server misbehaved" (infra) from a code failure.
+      if: always()
+      run: |
+        mkdir -p svc-logs
+        docker ps -a > svc-logs/docker-ps.txt 2>&1 || true
+        for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null); do
+          docker logs "$c" > "svc-logs/$c.log" 2>&1 || true
+        done
+    - name: Upload service logs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: svc-logs-py${{ matrix.python-version }}
+        path: svc-logs/
+        if-no-files-found: ignore
+    - name: Flag infra-only failure
+      # All JUnit suites report zero failures/errors while the job is
+      # red: the signature of the SIGSEGV-at-exit flake (or any other
+      # runner/infra crash after tests passed). Surface it as a run
+      # annotation so triage does not need to open the raw log.
+      if: failure()
+      run: |
+        python - <<'PY'
+        import glob, re
+        files = glob.glob('build/test-reports/*.xml')
+        total = 0
+        for f in files:
+            text = open(f, errors='replace').read()
+            total += sum(int(g) for g in re.findall(
+                r'(?:failures|errors)="(\d+)"', text))
+        if files and total == 0:
+            print('::warning title=Infra-only failure::All test suites '
+                  'passed; this job failure is a runner/JVM-exit crash '
+                  '(infra), not a code failure.')
+        PY
 #    - name: Coveralls
 #      uses: baztian/coveralls-python-action@new-merged-changes
 #      with:
@@ -179,7 +230,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install tox tox-gh-actions
+        python -m pip install tox "tox-gh-actions>=3.5.1"
     - name: Test with tox
       run: tox -e py314-driver-oracle
       env:
@@ -240,7 +291,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install tox tox-gh-actions
+        python -m pip install tox "tox-gh-actions>=3.5.1"
     - name: Test with tox
       run: tox -e py314-driver-mssql
       env:
@@ -303,7 +354,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install tox tox-gh-actions
+        python -m pip install tox "tox-gh-actions>=3.5.1"
     - name: Test with tox
       run: tox -e py314-driver-trino
       env:
@@ -374,7 +425,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install tox tox-gh-actions
+        python -m pip install tox "tox-gh-actions>=3.5.1"
     - name: Test with tox
       run: tox -e py314-driver-db2
       env:
@@ -457,7 +508,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install tox tox-gh-actions
+        python -m pip install tox "tox-gh-actions>=3.5.1"
     - name: Test with tox (mock + hsqldb + postgres + mysql)
       run: |
         echo "JPype1==1.5.2" > /tmp/java8-constraints.txt
@@ -488,6 +539,16 @@ jobs:
         report_title: "JUnit Test Report (Java 8)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-java8
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
 
   test-jdk21:
     # JDK 16+ denies illegal reflective access by default (JEP 396), so the
@@ -533,7 +594,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install tox tox-gh-actions
+        python -m pip install tox "tox-gh-actions>=3.5.1"
     - name: Test with tox (mock + infrastructure on a module-denying JDK)
       run: tox -e py314-driver-mock
     - name: Publish Test Report
@@ -601,7 +662,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install tox tox-gh-actions
+        python -m pip install tox "tox-gh-actions>=3.5.1"
     - name: Test with tox
       run: tox -e py314-driver-drill
       env:

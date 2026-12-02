@@ -34,9 +34,12 @@ class MockTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
-    # JDBC types not supported by the Arrow data path (no Arrow type mapping)
-    _ARROW_UNSUPPORTED_TYPES = {'OTHER', 'NCLOB', 'SQLXML', 'ROWID', 'ARRAY',
-                                'TIME_WITH_TIMEZONE', 'TIMESTAMP_WITH_TIMEZONE'}
+    # JDBC types not consumed by the Arrow data path via the mock driver:
+    # ARRAY needs rs.getArray() which the mock does not stub (covered by the
+    # HSQLDB/PostgreSQL array tests instead). Flat types without a native
+    # Arrow representation are mapped to VARCHAR by the extension — see
+    # test_string_fallback_types_round_trip below.
+    _ARROW_UNSUPPORTED_TYPES = {'ARRAY'}
 
     def test_all_db_api_type_objects_have_valid_mapping(self):
         for db_api_type in jaydebeapiarrow.__dict__.values():
@@ -48,6 +51,96 @@ class MockTest(unittest.TestCase):
                     with self.conn.cursor() as cursor:
                         cursor.execute("dummy stmt")
                         cursor.fetchone()
+
+    # JDBC types with no native Arrow representation: the extension maps them
+    # to VARCHAR so they are read as strings via getString()
+    # (ExplicitTypeMapper string-fallback policy, UAT v2.2.0 finding F2).
+    _STRING_FALLBACK_TYPES = {'OTHER', 'ROWID', 'NCLOB', 'SQLXML',
+                              'TIME_WITH_TIMEZONE', 'DATALINK'}
+
+    def test_string_fallback_types_round_trip(self):
+        for type_name in self._STRING_FALLBACK_TYPES:
+            with self.subTest(type_name=type_name):
+                self.conn.jconn.mockType(type_name)
+                with self.conn.cursor() as cursor:
+                    cursor.execute("dummy stmt")
+                    result = cursor.fetchone()
+                self.assertIsInstance(result[0], str)
+
+    def test_fallback_decimal_non_numeric_text_returns_string(self):
+        """NUMERIC string-fallback columns holding non-numeric text return
+        str instead of raising decimal.InvalidOperation (issue #150)."""
+        import jpype
+        Types = jpype.java.sql.Types
+
+        self.conn.jconn.mockMultiColumnResult(
+            [Types.NUMERIC], ['{"x": 1}'])
+        with self.conn.cursor() as cursor:
+            cursor.execute("dummy stmt")
+            result = cursor.fetchone()
+        self.assertEqual(result[0], '{"x": 1}')
+
+        self.conn.jconn.mockMultiColumnResult(
+            [Types.NUMERIC], ['1.50'])
+        with self.conn.cursor() as cursor:
+            cursor.execute("dummy stmt")
+            result = cursor.fetchone()
+        self.assertEqual(result[0], Decimal('1.50'))
+
+    def test_duplicate_column_names_are_preserved(self):
+        """Result sets with duplicate column names keep every column and
+        value in the row path (UAT duplicate-column finding)."""
+        import jpype
+        Types = jpype.java.sql.Types
+
+        self.conn.jconn.mockMultiColumnResultNamed(
+            [Types.INTEGER, Types.INTEGER, Types.VARCHAR],
+            [1, 2, 'x'],
+            ['val', 'val', 'other'])
+        with self.conn.cursor() as cursor:
+            cursor.execute("dummy stmt")
+            self.assertEqual(cursor.fetchone(), (1, 2, 'x'))
+            self.assertEqual([d[0] for d in cursor.description],
+                             ['val', 'val', 'other'])
+
+    def test_vendor_specific_type_codes_map_to_string(self):
+        """Vendor-specific JDBC codes (no JDBCType constant) map to VARCHAR
+        via getString() unless the type name matches a better representation
+        (issue #149)."""
+        cases = [
+            (-103, 'INTERVALYM', '+01-00', str),            # Oracle INTERVAL YEAR TO MONTH
+            (-104, 'INTERVALDS', '+000000001 01:00:00', str),  # Oracle INTERVAL DAY TO SECOND
+            (-155, 'datetimeoffset', '2024-01-15 10:30:00 +02:00', str),  # SQL Server
+            (-156, 'sql_variant', '123', str),              # SQL Server
+            (2016, 'JSON', '{"a":1}', str),                 # Oracle 23c native JSON
+            (-13, None, 'some/dir/file', str),              # Oracle BFILE (null type name)
+            (100, 'BINARY_FLOAT', '1.5', float),            # name-matched to DOUBLE
+        ]
+        for code, type_name, value, expected_type in cases:
+            with self.subTest(code=code):
+                self.conn.jconn.mockTypeWithCode(code, type_name, value)
+                with self.conn.cursor() as cursor:
+                    cursor.execute("dummy stmt")
+                    result = cursor.fetchone()
+                self.assertIsInstance(result[0], expected_type)
+
+    # Structured JDBC types: no flat representation; must fail fast with the
+    # column and type named (#153), not with Arrow's generic errors.
+    _STRUCTURED_TYPES = ('STRUCT', 'JAVA_OBJECT', 'DISTINCT', 'REF', 'REF_CURSOR')
+
+    def test_structured_types_fail_with_named_column_error(self):
+        for type_name in self._STRUCTURED_TYPES:
+            with self.subTest(type_name=type_name):
+                self.conn.jconn.mockType(type_name)
+                with self.conn.cursor() as cursor:
+                    cursor.execute("dummy stmt")
+                    with self.assertRaises(
+                            jaydebeapiarrow.DatabaseError) as ctx:
+                        cursor.fetchone()
+                message = str(ctx.exception)
+                self.assertIn(type_name, message)
+                self.assertIn('DummyColumn', message)
+                self.assertIn('Cast the column to text', message)
 
     def test_ancient_date_mapped(self):
         date = datetime(year=70, month=1, day=1).date()
