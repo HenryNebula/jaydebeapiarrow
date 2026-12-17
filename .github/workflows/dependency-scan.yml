@@ -58,7 +58,7 @@ jobs:
       - name: Resolve Python lockfile
         # uv.lock is gitignored; resolve it so the scanner sees the real
         # transitive Python tree, not just pyproject ranges.
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
       - run: uv lock
       - name: Trivy scan bundled jar
         # rootfs, not fs: Trivy's fs mode ignores jar archives.
