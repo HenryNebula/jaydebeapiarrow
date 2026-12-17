@@ -13,6 +13,23 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
 
+  <!-- Pin every netty artifact in the transitive tree (arrow-memory-netty
+       pulls netty-common/-buffer, which end up shaded into the packaged
+       jar) to the current 4.1 line.  The netty-common version resolved by
+       arrow 16.0.0 (4.1.108.Final) carries CVE-2024-47535 (fixed in
+       4.1.115.Final) and CVE-2025-25193 (fixed in 4.1.118.Final). -->
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-bom</artifactId>
+        <version>4.1.142.Final</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
   <dependencies>
     <dependency>
       <groupId>junit</groupId>
