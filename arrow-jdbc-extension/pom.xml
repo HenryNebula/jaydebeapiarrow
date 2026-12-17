@@ -13,17 +13,28 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
 
-  <!-- Pin every netty artifact in the transitive tree (arrow-memory-netty
-       pulls netty-common/-buffer, which end up shaded into the packaged
-       jar) to the current 4.1 line.  The netty-common version resolved by
-       arrow 16.0.0 (4.1.108.Final) carries CVE-2024-47535 (fixed in
-       4.1.115.Final) and CVE-2025-25193 (fixed in 4.1.118.Final). -->
+  <!-- Pin the transitive artifacts that get shaded into the packaged jar
+       to current lines (verified with trivy rootfs scans of the built
+       jar; see .github/workflows/dependency-scan.yml):
+       - netty (via arrow-memory-netty): 4.1.108.Final carries
+         CVE-2024-47535 (fixed 4.1.115.Final) and CVE-2025-25193
+         (fixed 4.1.118.Final), both in netty-common.
+       - jackson (via arrow-java): 2.17.0 accumulates 16 CVE-2025/2026
+         findings across jackson-core/jackson-databind; 2.x maintains
+         compatibility, arrow only uses basic databind parsing. -->
   <dependencyManagement>
     <dependencies>
       <dependency>
         <groupId>io.netty</groupId>
         <artifactId>netty-bom</artifactId>
         <version>4.1.142.Final</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>com.fasterxml.jackson</groupId>
+        <artifactId>jackson-bom</artifactId>
+        <version>2.23.1</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
