@@ -5,13 +5,19 @@ name: dependency-scan
 # workflow validates what we actually SHIP:
 # - jaydebeapiarrow/lib/*.jar — the shaded arrow-jdbc-extension jar.
 #   Trivy's Java analyzer reads META-INF/maven/*/pom.properties inside
-#   jar archives, so every shaded artifact (arrow, netty, slf4j, ...)
-#   is inventoried and CVE-checked.  The jar is gitignored and pom-built,
-#   so we rebuild it first exactly like CI/publish do.
-# - uv.lock — the Python runtime dependency lockfile.
+#   jar archives, so every shaded artifact (arrow, netty, jackson, slf4j,
+#   ...) is inventoried and CVE-checked.  The jar is gitignored and
+#   pom-built, so we rebuild it first exactly like CI/publish do.
+#   NOTE: the jar must be scanned with scan-type "rootfs" — "fs" mode
+#   does not analyze jar archives (verified empirically).
+# - uv.lock — the Python runtime dependency lockfile.  uv.lock is
+#   gitignored (library policy), so it is resolved fresh from
+#   pyproject.toml on the runner first.
 # Results upload as SARIF to the Security tab (categories
-# "trivy-bundled-jar" / "trivy-python").  exit-code is left at 0:
-# findings are reported, they do not fail the workflow.
+# "trivy-bundled-jar" / "trivy-python").  exit-code 0: findings are
+# reported, they do not fail the workflow.  Severity gate is MEDIUM and
+# up — the bundled-netty CVEs (CVE-2024-47535 / CVE-2025-25193) rate
+# MEDIUM in Trivy's NVD mapping, so HIGH,CRITICAL-only would hide them.
 on:
   schedule:
     # Weekly drift catch against the refreshed vulnerability DB.
@@ -49,33 +55,41 @@ jobs:
             depscan-maven-
       - name: Build shaded extension jar
         run: bash test/build.sh
+      - name: Resolve Python lockfile
+        # uv.lock is gitignored; resolve it so the scanner sees the real
+        # transitive Python tree, not just pyproject ranges.
+        uses: astral-sh/setup-uv@v10
+      - run: uv lock
       - name: Trivy scan bundled jar
+        # rootfs, not fs: Trivy's fs mode ignores jar archives.
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          scan-type: fs
+          scan-type: rootfs
           scan-ref: jaydebeapiarrow/lib
           scanners: vuln
-          severity: HIGH,CRITICAL
+          severity: MEDIUM,HIGH,CRITICAL
           format: sarif
           output: jar-trivy.sarif
+          exit-code: 0
       - name: Trivy scan Python lockfile
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: uv.lock
           scanners: vuln
-          severity: HIGH,CRITICAL
+          severity: MEDIUM,HIGH,CRITICAL
           format: sarif
           output: python-trivy.sarif
+          exit-code: 0
       - name: Upload jar scan results
         uses: github/codeql-action/upload-sarif@v3
-        if: always()
+        if: always() && hashFiles('jar-trivy.sarif') != ''
         with:
           sarif_file: jar-trivy.sarif
           category: trivy-bundled-jar
       - name: Upload Python scan results
         uses: github/codeql-action/upload-sarif@v3
-        if: always()
+        if: always() && hashFiles('python-trivy.sarif') != ''
         with:
           sarif_file: python-trivy.sarif
           category: trivy-python
