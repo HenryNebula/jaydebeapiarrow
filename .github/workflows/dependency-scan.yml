@@ -1,0 +1,95 @@
+name: dependency-scan
+
+# Free OSS dependency scanning, part 2: Trivy over the real artifacts.
+# Dependabot (see .github/dependabot.yml) works from manifests; this
+# workflow validates what we actually SHIP:
+# - jaydebeapiarrow/lib/*.jar — the shaded arrow-jdbc-extension jar.
+#   Trivy's Java analyzer reads META-INF/maven/*/pom.properties inside
+#   jar archives, so every shaded artifact (arrow, netty, jackson, slf4j,
+#   ...) is inventoried and CVE-checked.  The jar is gitignored and
+#   pom-built, so we rebuild it first exactly like CI/publish do.
+#   NOTE: the jar must be scanned with scan-type "rootfs" — "fs" mode
+#   does not analyze jar archives (verified empirically).
+# - uv.lock — the Python runtime dependency lockfile.  uv.lock is
+#   gitignored (library policy), so it is resolved fresh from
+#   pyproject.toml on the runner first.
+# Results upload as SARIF to the Security tab (categories
+# "trivy-bundled-jar" / "trivy-python").  exit-code 0: findings are
+# reported, they do not fail the workflow.  Severity gate is MEDIUM and
+# up — the bundled-netty CVEs (CVE-2024-47535 / CVE-2025-25193) rate
+# MEDIUM in Trivy's NVD mapping, so HIGH,CRITICAL-only would hide them.
+on:
+  schedule:
+    # Weekly drift catch against the refreshed vulnerability DB.
+    # Runs on the default branch only once merged there.
+    - cron: '23 7 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/dependency-scan.yml'
+      - 'arrow-jdbc-extension/**'
+      - 'test/build.sh'
+      - 'pyproject.toml'
+      - 'uv.lock'
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: '11'
+          distribution: 'temurin'
+      - name: Maven cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository
+          key: depscan-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            depscan-maven-
+      - name: Build shaded extension jar
+        run: bash test/build.sh
+      - name: Resolve Python lockfile
+        # uv.lock is gitignored; resolve it so the scanner sees the real
+        # transitive Python tree, not just pyproject ranges.
+        uses: astral-sh/setup-uv@v10.4.2
+      - run: uv lock
+      - name: Trivy scan bundled jar
+        # rootfs, not fs: Trivy's fs mode ignores jar archives.
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: rootfs
+          scan-ref: jaydebeapiarrow/lib
+          scanners: vuln
+          severity: MEDIUM,HIGH,CRITICAL
+          format: sarif
+          output: jar-trivy.sarif
+          exit-code: 0
+      - name: Trivy scan Python lockfile
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: uv.lock
+          scanners: vuln
+          severity: MEDIUM,HIGH,CRITICAL
+          format: sarif
+          output: python-trivy.sarif
+          exit-code: 0
+      - name: Upload jar scan results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('jar-trivy.sarif') != ''
+        with:
+          sarif_file: jar-trivy.sarif
+          category: trivy-bundled-jar
+      - name: Upload Python scan results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('python-trivy.sarif') != ''
+        with:
+          sarif_file: python-trivy.sarif
+          category: trivy-python

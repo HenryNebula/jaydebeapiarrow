@@ -1,0 +1,26 @@
+# Free OSS dependency scanning, part 1: Dependabot.
+# - "pip" keeps the runtime Python deps (pyproject.toml + uv.lock) current
+#   and raises vulnerability alerts.
+# - "maven" covers the shaded extension's dependency tree
+#   (arrow-*, netty-bom, slf4j, fliptables) — Dependabot resolves
+#   transitive deps, so a CVE in e.g. bundled netty-common alerts even
+#   though only arrow-memory-netty declares it.
+# - "github-actions" keeps the workflow action versions current.
+# Part 2 is .github/workflows/dependency-scan.yml, which scans the
+# actually-built shaded jar with Trivy (see there for why both are needed).
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "maven"
+    directory: "/arrow-jdbc-extension"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
