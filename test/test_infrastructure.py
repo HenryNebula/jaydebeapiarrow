@@ -960,6 +960,38 @@ print("LEVEL=" + str(root.getLevel()))
         self.assertEqual(stdout, 'LEVEL=SEVERE',
                          f'User JUL config not honored.\nstdout: {stdout}\nstderr: {stderr}')
 
+    def test_unsafe_deprecation_warning_suppressed(self):
+        """Issue #166: JDK 24+ (JEP 498) prints a one-time warning when
+        the bundled Arrow/Netty stack first calls a sun.misc.Unsafe
+        memory-access method.  connect() must start the JVM with
+        --sun-misc-unsafe-memory-access=allow (visible in the JVM input
+        arguments on every JDK; JDK <= 22 merely ignores the unknown
+        option), and an execute/fetch cycle must not leak the warning."""
+        jar = self._mock_jar()
+        code = f'''
+import jpype, jaydebeapiarrow
+conn = jaydebeapiarrow.connect(
+    "org.jaydebeapi.mockdriver.MockDriver",
+    "jdbc:jaydebeapi://dummyurl",
+    jars={repr(jar)},
+)
+args = jpype.java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()
+print("FLAG=" + str(any('--sun-misc-unsafe-memory-access' in str(a) for a in args)))
+conn.jconn.mockType('INTEGER')
+curs = conn.cursor()
+curs.execute("dummy stmt")
+curs.fetchone()
+conn.close()
+'''
+        stdout, stderr = self._run_in_subprocess(code, env=self._bare_env())
+        self.assertIn('FLAG=True', stdout,
+                      '--sun-misc-unsafe-memory-access missing from JVM args.'
+                      f'\nstdout: {stdout}\nstderr: {stderr}')
+        self.assertNotIn('terminally deprecated', stderr,
+                         f'JEP 498 warning leaked to stderr.\nstderr: {stderr}')
+        self.assertNotIn('sun.misc.Unsafe', stderr,
+                         f'JEP 498 warning leaked to stderr.\nstderr: {stderr}')
+
     def test_classpath_order_is_deterministic(self):
         """jars= entries must precede the packaged extension jar on the
         classpath, with no duplicates (stable SLF4J provider order)."""
@@ -1011,6 +1043,30 @@ class JulConfigInjectionTest(unittest.TestCase):
         self.assertEqual(
             jaydebeapiarrow._default_jul_config_arg(
                 ['-Djava.util.logging.config.class=com.acme.LogCfg']), [])
+
+
+class UnsafeMemoryAccessInjectionTest(unittest.TestCase):
+    """Skip logic for the default --sun-misc-unsafe-memory-access=allow
+    injection (issue #166)."""
+
+    def test_injected_when_no_user_value(self):
+        self.assertEqual(
+            jaydebeapiarrow._default_unsafe_memory_access_arg(None),
+            ['--sun-misc-unsafe-memory-access=allow'])
+
+    def test_injected_for_unrelated_args(self):
+        args = jaydebeapiarrow._default_unsafe_memory_access_arg(['-Xmx1g'])
+        self.assertEqual(args, ['--sun-misc-unsafe-memory-access=allow'])
+
+    def test_skipped_for_user_allow(self):
+        self.assertEqual(
+            jaydebeapiarrow._default_unsafe_memory_access_arg(
+                ['--sun-misc-unsafe-memory-access=allow']), [])
+
+    def test_skipped_for_user_warn(self):
+        self.assertEqual(
+            jaydebeapiarrow._default_unsafe_memory_access_arg(
+                ['-Xmx1g', '--sun-misc-unsafe-memory-access=warn']), [])
 
 
 # ---------------------------------------------------------------------------
