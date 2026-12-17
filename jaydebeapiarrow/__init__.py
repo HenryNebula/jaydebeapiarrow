@@ -428,9 +428,32 @@ def _default_jul_config_arg(jvm_args):
     return [f'-Djava.util.logging.config.file={_DEFAULT_LOGGING_PROPERTIES}']
 
 
+_UNSAFE_MEMORY_ACCESS_OPTION = '--sun-misc-unsafe-memory-access'
+
+
+def _default_unsafe_memory_access_arg(jvm_args):
+    """JVM args re-enabling sun.misc.Unsafe memory-access methods, or []
+    when the user already chose a mode via jvm_args.
+
+    JDK 24+ (JEP 498) prints a one-time terminal-deprecation warning when
+    the bundled Arrow/Netty stack first calls one of those methods (#166).
+    Arrow still depends on them (arrow-java issue #511 tracks the FFM
+    migration) and upstream recommends this flag, so inject it to keep
+    connect() quiet by default.  The option is unknown to JDK <= 22 and
+    ignored thanks to ignoreUnrecognized=True — the same mechanism that
+    lets the --add-opens args pass on JDK 8.  A user-supplied value always
+    wins, e.g. --sun-misc-unsafe-memory-access=warn to see the warning
+    again or =deny to test removal readiness.
+    """
+    for arg in jvm_args or []:
+        if arg.startswith(_UNSAFE_MEMORY_ACCESS_OPTION):
+            return []
+    return [f'{_UNSAFE_MEMORY_ACCESS_OPTION}=allow']
+
+
 def _jdbc_connect_jpype(jclassname, url, driver_args, jars, libs, jvm_args=None, experimental=None):
     import jpype
-    global _jvm_starting, _jvm_started_pid
+    global _jvm_starting, _jvm_started_pid, old_jpype
 
     _experimental = experimental or {}
 
@@ -483,20 +506,7 @@ def _jdbc_connect_jpype(jclassname, url, driver_args, jars, libs, jvm_args=None,
             # section of the usage docs for the -Dfile.encoding=UTF-8
             # workaround.
 
-            # Add-opens for Apache Arrow on Java 9+
-            args.append('--add-opens=java.base/java.nio=ALL-UNNAMED')
-            # Drill's javassist needs reflective access to ClassLoader.defineClass
-            args.append('--add-opens=java.base/java.lang=ALL-UNNAMED')
-            # Default JUL config (WARNING console) unless the user brings
-            # their own java.util.logging configuration.  Injected before
-            # user args: the JVM lets a later duplicate -D win, so an
-            # explicit user value overrides even without the skip check.
-            args.extend(_default_jul_config_arg(jvm_args))
-            # User-supplied extra JVM arguments
-            args.extend(jvm_args or [])
-
             jvm_path = jpype.getDefaultJVMPath()
-            global old_jpype
             if hasattr(jpype, '__version__'):
                 try:
                     ver_match = re.match(r'\d+\.\d+', jpype.__version__)
@@ -506,6 +516,25 @@ def _jdbc_connect_jpype(jclassname, url, driver_args, jars, libs, jvm_args=None,
                             old_jpype = True
                 except ValueError:
                     pass
+
+            # Add-opens for Apache Arrow on Java 9+
+            args.append('--add-opens=java.base/java.nio=ALL-UNNAMED')
+            # Drill's javassist needs reflective access to ClassLoader.defineClass
+            args.append('--add-opens=java.base/java.lang=ALL-UNNAMED')
+            # Default JUL config (WARNING console) unless the user brings
+            # their own java.util.logging configuration.  Injected before
+            # user args: the JVM lets a later duplicate -D win, so an
+            # explicit user value overrides even without the skip check.
+            args.extend(_default_jul_config_arg(jvm_args))
+            # Keep the JDK 24+ (JEP 498) sun.misc.Unsafe terminal-deprecation
+            # warning (#166) out of the logs: the bundled Arrow/Netty stack
+            # still uses those methods.  Not injected on ancient JPype, which
+            # cannot ignore unknown options on JDK <= 22.
+            if not old_jpype:
+                args.extend(_default_unsafe_memory_access_arg(jvm_args))
+            # User-supplied extra JVM arguments
+            args.extend(jvm_args or [])
+
             if old_jpype:
                 jpype.startJVM(jvm_path, *args,
                                classpath=class_path)
