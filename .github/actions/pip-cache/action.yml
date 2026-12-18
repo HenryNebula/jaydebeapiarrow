@@ -1,0 +1,23 @@
+name: Pip cache
+description: >
+  Shared pip wheel cache for the tox test jobs. One key scheme for all
+  jobs: the wheel cache is content-addressed, so sharing it across
+  Python versions and per-job constraints (e.g. the Java 8 leg's
+  JPype1 pin) is always safe and maximizes the hit rate.
+
+  The caller passes hashFiles('tox.ini', 'pyproject.toml') (see
+  maven-cache/action.yml for why hashFiles() cannot run here).
+inputs:
+  deps-hash:
+    description: hashFiles('tox.ini', 'pyproject.toml') from the caller
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Pip cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ inputs.deps-hash }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
