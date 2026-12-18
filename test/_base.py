@@ -16,6 +16,7 @@
 # License along with JayDeBeApi.  If not, see
 # <http://www.gnu.org/licenses/>.
 
+import contextlib
 import os
 from datetime import datetime
 from decimal import Decimal
@@ -32,27 +33,21 @@ class IntegrationTestBase:
     def _cast_datetime(self, datetime_str, fmt=r'%Y-%m-%d %H:%M:%S'):
         if self.JDBC_SUPPORT_TEMPORAL_TYPE and type(datetime_str) is str:
             return datetime.strptime(datetime_str, fmt)
-        else:
-            return datetime_str
+        return datetime_str
 
     def _cast_time(self, time_str, fmt=r'%H:%M:%S'):
         if self.JDBC_SUPPORT_TEMPORAL_TYPE and type(time_str) is str:
             return datetime.strptime(time_str, fmt).time()
-        else:
-            return time_str
+        return time_str
 
     def _cast_date(self, date_str, fmt=r'%Y-%m-%d'):
         if self.JDBC_SUPPORT_TEMPORAL_TYPE and type(date_str) is str:
             return datetime.strptime(date_str, fmt).date()
-        else:
-            return date_str
+        return date_str
 
     def sql_file(self, filename):
-        f = open(filename)
-        try:
+        with open(filename) as f:
             lines = f.readlines()
-        finally:
-            f.close()
         stmt = []
         stmts = []
         for i in lines:
@@ -84,10 +79,8 @@ class IntegrationTestBase:
         with self.conn.cursor() as cursor:
             for table in ('ACCOUNT', 'NUMERIC_TEST', 'NUMERIC_COMBO',
                           'DOUBLE_TEST', 'BIGINT_TEST'):
-                try:
+                with contextlib.suppress(Exception):
                     cursor.execute(f"DROP TABLE {table}")
-                except Exception:
-                    pass
 
     @staticmethod
     def _quiet_connect(*args, **kwargs):
@@ -130,10 +123,8 @@ class IntegrationTestBase:
         with self.conn.cursor() as cursor:
             cursor.execute("drop table ACCOUNT")
             self._numeric_teardown()
-        try:
+        with contextlib.suppress(Exception):
             self.conn.jconn.setAutoCommit(True)
-        except Exception:
-            pass
         self.conn.close()
 
     def test_execute_and_fetch_no_data(self):
@@ -357,29 +348,24 @@ class IntegrationTestBase:
         auto-generated key when Statement.RETURN_GENERATED_KEYS was used.
         """
         with self.conn.cursor() as cursor:
-            try:
+            with contextlib.suppress(Exception):
                 cursor.execute("DROP TABLE IF EXISTS LASTROWID_TEST")
-            except Exception:
-                try:
-                    cursor.execute("DROP TABLE LASTROWID_TEST")
-                except Exception:
-                    pass
+            with contextlib.suppress(Exception):
+                cursor.execute("DROP TABLE LASTROWID_TEST")
             cursor.execute(self._autoincrement_create_sql())
             try:
                 cursor.execute("INSERT INTO LASTROWID_TEST (val) VALUES ('test')")
                 self.assertIsNotNone(cursor.lastrowid)
                 self.assertIsInstance(cursor.lastrowid, int)
             finally:
-                try:
+                with contextlib.suppress(Exception):
                     cursor.execute("DROP TABLE LASTROWID_TEST")
-                except Exception:
-                    pass
 
     def test_sql_exception_message_is_clean(self):
         """SQL exceptions should produce clean messages without JPype artefacts."""
-        with self.conn.cursor() as cursor:
-            with self.assertRaises(jaydebeapiarrow.DatabaseError) as cm:
-                cursor.execute("SELECT * FROM nonexistent_table")
+        with self.conn.cursor() as cursor, \
+                self.assertRaises(jaydebeapiarrow.DatabaseError) as cm:
+            cursor.execute("SELECT * FROM nonexistent_table")
         msg = str(cm.exception)
         self.assertTrue("Exception" in msg, f"Expected 'Exception' in: {msg}")
         self.assertNotIn("java.sql.java.sql", msg)
@@ -652,14 +638,10 @@ class IntegrationTestBase:
 
     def _numeric_teardown(self):
         with self.conn.cursor() as cursor:
-            try:
+            with contextlib.suppress(Exception):
                 cursor.execute("DROP TABLE NUMERIC_TEST")
-            except Exception:
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 cursor.execute("DROP TABLE NUMERIC_COMBO")
-            except Exception:
-                pass
 
     def _double_create_sql(self):
         return "CREATE TABLE DOUBLE_TEST (val DOUBLE)"
@@ -900,10 +882,8 @@ class IntegrationTestBase:
 
     def _safe_drop(self, cursor, table):
         """Drop a table, ignoring errors if it doesn't exist."""
-        try:
+        with contextlib.suppress(Exception):
             cursor.execute(f"DROP TABLE {table}")
-        except Exception:
-            pass
 
     def test_fetchone_after_ddl_returns_none(self):
         """fetchone() after a DDL statement (CREATE TABLE) should return None."""

@@ -39,7 +39,7 @@ class MockTest(unittest.TestCase):
     # HSQLDB/PostgreSQL array tests instead). Flat types without a native
     # Arrow representation are mapped to VARCHAR by the extension — see
     # test_string_fallback_types_round_trip below.
-    _ARROW_UNSUPPORTED_TYPES = {'ARRAY'}
+    _ARROW_UNSUPPORTED_TYPES = frozenset({'ARRAY'})
 
     def test_all_db_api_type_objects_have_valid_mapping(self):
         for db_api_type in jaydebeapiarrow.__dict__.values():
@@ -55,8 +55,8 @@ class MockTest(unittest.TestCase):
     # JDBC types with no native Arrow representation: the extension maps them
     # to VARCHAR so they are read as strings via getString()
     # (ExplicitTypeMapper string-fallback policy, UAT v2.2.0 finding F2).
-    _STRING_FALLBACK_TYPES = {'OTHER', 'ROWID', 'NCLOB', 'SQLXML',
-                              'TIME_WITH_TIMEZONE', 'DATALINK'}
+    _STRING_FALLBACK_TYPES = frozenset({'OTHER', 'ROWID', 'NCLOB', 'SQLXML',
+                                        'TIME_WITH_TIMEZONE', 'DATALINK'})
 
     def test_string_fallback_types_round_trip(self):
         for type_name in self._STRING_FALLBACK_TYPES:
