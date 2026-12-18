@@ -46,13 +46,9 @@ jobs:
         with:
           java-version: '11'
           distribution: 'temurin'
-      - name: Maven cache
-        uses: actions/cache@v5
+      - uses: ./.github/actions/maven-cache
         with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-
+          pom-hash: ${{ hashFiles('**/pom.xml') }}
       - name: Build shaded extension jar
         run: bash test/build.sh
       - name: Resolve Python lockfile
