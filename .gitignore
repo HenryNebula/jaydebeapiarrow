@@ -18,6 +18,7 @@ target/
 .classpath
 .project
 .tox
+.envrc
 .coverage
 *.iml
 .idea/
