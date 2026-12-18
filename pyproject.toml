@@ -32,7 +32,11 @@ classifiers = [
 ]
 dependencies = [
     "JPype1>=1.0.0",
-    "pyarrow>=16.0.0",
+    # CVE-2026-25087 (HIGH, use-after-free in Arrow C++, fixed in
+    # 23.0.1) — 23.x has no Python 3.9 wheels, so 3.9 keeps the old
+    # floor and stays exposed unless the user upgrades Python.
+    "pyarrow>=23.0.1; python_version>='3.10'",
+    "pyarrow>=16.0.0; python_version<'3.10'",
     "cffi",
 ]
 
