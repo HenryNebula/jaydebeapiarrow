@@ -50,9 +50,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.m2/repository
-          key: depscan-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
-            depscan-maven-
+            ${{ runner.os }}-maven-
       - name: Build shaded extension jar
         run: bash test/build.sh
       - name: Resolve Python lockfile

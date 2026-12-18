@@ -37,7 +37,6 @@ jobs:
     strategy:
       matrix:
         python-version: [3.9, 3.14]
-        plattform: ["Python"]
 
     services:
       postgres:
@@ -78,10 +77,10 @@ jobs:
     - name: Maven cache
       uses: actions/cache@v5
       with:
-        path: .tox/shared/.m2
-        key: ${{ matrix.plattform }}-${{ matrix.python-version }}-maven-${{ hashFiles('**/pom.xml') }}
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
         restore-keys: |
-          ${{ matrix.plattform }}-${{ matrix.python-version }}-maven-
+          ${{ runner.os }}-maven-
     - name: JDBC driver cache
       uses: actions/cache@v5
       with:
@@ -91,9 +90,9 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: ${{ matrix.plattform }}-${{ matrix.python-version }}-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          ${{ matrix.plattform }}-${{ matrix.python-version }}-pip-
+          ${{ runner.os }}-pip-
 
     - name: Install dependencies
       run: |
@@ -220,13 +219,25 @@ jobs:
       with:
         java-version: '11'
         distribution: 'temurin'
+    - name: Maven cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-maven-
+    - name: JDBC driver cache
+      uses: actions/cache@v5
+      with:
+        path: test/jars/
+        key: ${{ runner.os }}-jdbc-drivers-${{ hashFiles('test/download_jdbc_drivers.sh') }}
     - name: Pip cache
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: ${{ runner.os }}-py3.14-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          ${{ runner.os }}-py3.14-pip-
+          ${{ runner.os }}-pip-
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -248,6 +259,16 @@ jobs:
         report_title: "JUnit Test Report (Oracle)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-oracle
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
 
   test-mssql:
     runs-on: ubuntu-latest
@@ -281,13 +302,25 @@ jobs:
       with:
         java-version: '11'
         distribution: 'temurin'
+    - name: Maven cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-maven-
+    - name: JDBC driver cache
+      uses: actions/cache@v5
+      with:
+        path: test/jars/
+        key: ${{ runner.os }}-jdbc-drivers-${{ hashFiles('test/download_jdbc_drivers.sh') }}
     - name: Pip cache
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: ${{ runner.os }}-py3.14-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          ${{ runner.os }}-py3.14-pip-
+          ${{ runner.os }}-pip-
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -309,6 +342,16 @@ jobs:
         report_title: "JUnit Test Report (MSSQL)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-mssql
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
 
   test-trino:
     runs-on: ubuntu-latest
@@ -344,13 +387,25 @@ jobs:
       with:
         java-version: '11'
         distribution: 'temurin'
+    - name: Maven cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-maven-
+    - name: JDBC driver cache
+      uses: actions/cache@v5
+      with:
+        path: test/jars/
+        key: ${{ runner.os }}-jdbc-drivers-${{ hashFiles('test/download_jdbc_drivers.sh') }}
     - name: Pip cache
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: ${{ runner.os }}-py3.14-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          ${{ runner.os }}-py3.14-pip-
+          ${{ runner.os }}-pip-
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -371,6 +426,16 @@ jobs:
         report_title: "JUnit Test Report (Trino)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-trino
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
 
   test-db2:
     runs-on: ubuntu-latest
@@ -392,6 +457,13 @@ jobs:
       with:
         java-version: '11'
         distribution: 'temurin'
+    - name: Maven cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-maven-
     - name: JDBC driver cache
       uses: actions/cache@v5
       with:
@@ -418,9 +490,9 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: ${{ runner.os }}-py${{ matrix.python-version }}-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          ${{ runner.os }}-py${{ matrix.python-version }}-pip-
+          ${{ runner.os }}-pip-
 
     - name: Install dependencies
       run: |
@@ -443,6 +515,16 @@ jobs:
         report_title: "JUnit Test Report (DB2)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-db2
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
 
   test-java8:
     runs-on: ubuntu-latest
@@ -489,22 +571,26 @@ jobs:
     - name: Maven cache
       uses: actions/cache@v5
       with:
-        path: .tox/shared/.m2
-        key: java8-py3.14-maven-${{ hashFiles('**/pom.xml') }}
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
         restore-keys: |
-          java8-py3.14-maven-
+          ${{ runner.os }}-maven-
     - name: JDBC driver cache
+      # Isolated java8 namespace on purpose: the --java8 flag downloads
+      # different driver versions into the same test/jars/ path, and the
+      # download script skips existing files — a shared restore-key could
+      # silently leave modern jars in place for the Java 8 leg.
       uses: actions/cache@v5
       with:
         path: test/jars/
-        key: java8-jdbc-drivers-${{ hashFiles('test/download_jdbc_drivers.sh') }}
+        key: ${{ runner.os }}-jdbc-drivers-java8-${{ hashFiles('test/download_jdbc_drivers.sh') }}
     - name: Pip cache
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: java8-py3.14-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          java8-py3.14-pip-
+          ${{ runner.os }}-pip-
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -575,10 +661,10 @@ jobs:
     - name: Maven cache
       uses: actions/cache@v5
       with:
-        path: .tox/shared/.m2
-        key: jdk21-py3.14-maven-${{ hashFiles('**/pom.xml') }}
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
         restore-keys: |
-          jdk21-py3.14-maven-
+          ${{ runner.os }}-maven-
     - name: JDBC driver cache
       uses: actions/cache@v5
       with:
@@ -588,9 +674,9 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: jdk21-py3.14-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          jdk21-py3.14-pip-
+          ${{ runner.os }}-pip-
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -607,6 +693,16 @@ jobs:
         report_title: "JUnit Test Report (JDK 21)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-jdk21
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
 
   test-jdk25:
     # JDK 24+ (JEP 498) prints a one-time terminal-deprecation warning when
@@ -635,10 +731,10 @@ jobs:
     - name: Maven cache
       uses: actions/cache@v5
       with:
-        path: .tox/shared/.m2
-        key: jdk25-py3.14-maven-${{ hashFiles('**/pom.xml') }}
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
         restore-keys: |
-          jdk25-py3.14-maven-
+          ${{ runner.os }}-maven-
     - name: JDBC driver cache
       uses: actions/cache@v5
       with:
@@ -648,9 +744,9 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: jdk25-py3.14-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          jdk25-py3.14-pip-
+          ${{ runner.os }}-pip-
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -667,6 +763,16 @@ jobs:
         report_title: "JUnit Test Report (JDK 25)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-jdk25
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
 
   test-drill:
     runs-on: ubuntu-latest
@@ -688,6 +794,13 @@ jobs:
       with:
         java-version: '11'
         distribution: 'temurin'
+    - name: Maven cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-maven-
     - name: JDBC driver cache
       uses: actions/cache@v5
       with:
@@ -715,9 +828,9 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ~/.cache/pip
-        key: ${{ runner.os }}-py${{ matrix.python-version }}-pip-${{ hashFiles('**/*requirements.txt', 'tox.ini', 'setup.py') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('tox.ini', 'pyproject.toml') }}
         restore-keys: |
-          ${{ runner.os }}-py${{ matrix.python-version }}-pip-
+          ${{ runner.os }}-pip-
 
     - name: Install dependencies
       run: |
@@ -738,3 +851,13 @@ jobs:
         report_title: "JUnit Test Report (Drill)"
         detailed_summary: true
         include_passed: true
+    - name: Upload JVM crash logs
+      # The JVM writes hs_err_pid*.log on SIGSEGV (the known flaky
+      # "exit code 245" = -11 at pytest exit). The runner discards them
+      # unless captured here, leaving no diagnostics for the crash.
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jvm-crash-logs-drill
+        path: hs_err_pid*.log
+        if-no-files-found: ignore
