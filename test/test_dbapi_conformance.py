@@ -145,9 +145,9 @@ class ConnectionAndCursorConformanceTest(unittest.TestCase):
         # stays lenient and returns None/[]; see the fetch_after_ddl tests
         # in test_hsqldb.)
         for method in ('fetchone', 'fetchmany', 'fetchall'):
-            with self.conn.cursor() as cursor:
-                with self.assertRaises(jaydebeapiarrow.Error, msg=method):
-                    getattr(cursor, method)()
+            with self.conn.cursor() as cursor, \
+                    self.assertRaises(jaydebeapiarrow.Error, msg=method):
+                getattr(cursor, method)()
 
     # --- Cursor: after execute -------------------------------------------
 
@@ -187,9 +187,8 @@ class ConnectionAndCursorConformanceTest(unittest.TestCase):
         self.conn.jconn.mockStringResult('x')
         with mock.patch.object(
                 jaydebeapiarrow.Cursor, '_set_stmt_parms',
-                lambda self, stmt, params, is_batch=False: None):
-            with self.conn.cursor() as cursor:
-                ret = cursor.executemany('dummy stmt', [('a',), ('b',)])
+                return_value=None), self.conn.cursor() as cursor:
+            ret = cursor.executemany('dummy stmt', [('a',), ('b',)])
         self.assertIsNone(ret)
         self.assertEqual(cursor.rowcount, -1)
 

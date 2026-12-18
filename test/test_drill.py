@@ -1,5 +1,6 @@
 
 import calendar
+import contextlib
 import os
 import unittest
 from datetime import timedelta
@@ -47,31 +48,22 @@ class DrillTest(IntegrationTestBase, unittest.TestCase):
 
     def setUpSql(self):
         jstmt = self.conn.jconn.createStatement()
-        try:
+        with contextlib.suppress(Exception):
             jstmt.execute("DROP TABLE IF EXISTS dfs.tmp.account")
-        except Exception:
-            pass
-        sql = open(os.path.join(_THIS_DIR, 'data', 'create_drill.sql')).read().strip().rstrip(';')
+        with open(os.path.join(_THIS_DIR, 'data', 'create_drill.sql')) as f:
+            sql = f.read().strip().rstrip(';')
         jstmt.execute(sql)
 
     def tearDown(self):
         jstmt = self.conn.jconn.createStatement()
-        try:
+        with contextlib.suppress(Exception):
             jstmt.execute("DROP TABLE IF EXISTS dfs.tmp.account")
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             jstmt.execute("DROP TABLE IF EXISTS dfs.tmp.numeric_test")
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             jstmt.execute("DROP TABLE IF EXISTS dfs.tmp.blob_test")
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             jstmt.execute("DROP TABLE IF EXISTS dfs.tmp.numeric_combo")
-        except Exception:
-            pass
         self.conn.close()
 
     def _query_table(self, cursor):

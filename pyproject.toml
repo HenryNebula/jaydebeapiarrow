@@ -69,7 +69,17 @@ target-version = "py39"
 # E/W pycodestyle, F pyflakes (real errors), I import sorting, UP pyupgrade,
 # B bugbear.  Deliberately NOT enabled: BLE/S/TRY/PL -- the JNI bridge
 # legitimately uses broad excepts (Java exception translation) and asserts.
-select = ["E", "F", "W", "I", "UP", "B"]
+# C4/SIM/RUF/RET505/PT are style rules applied to test/ only (see
+# per-file-ignores below); RET503 is left out because test helpers
+# legitimately end in self.skipTest()/self.fail().
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF", "RET505", "PT"]
+
+[tool.ruff.lint.per-file-ignores]
+# Library code keeps the minimal rule set above.
+"jaydebeapiarrow/**" = ["C4", "SIM", "RUF", "RET505", "PT"]
+# The test suite is unittest-style: self.assert* and assertRaises are
+# intentional, not PT009/PT027 violations.
+"test/**" = ["PT009", "PT027"]
 
 [tool.bumpversion]
 current_version = "2.2.0"
