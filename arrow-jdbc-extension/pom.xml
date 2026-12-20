@@ -70,7 +70,7 @@
     <dependency>
       <groupId>org.slf4j</groupId>
       <artifactId>slf4j-api</artifactId>
-      <version>2.0.9</version>
+      <version>2.0.20</version>
     </dependency>
     <!-- Route SLF4J (Arrow, netty, JDBC drivers) into java.util.logging so
          the packaged logging.properties governs all Java-side logging
