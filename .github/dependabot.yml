@@ -14,13 +14,20 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Version updates ride the dev-first flow (see devops.md); alerts are
+    # unaffected — they fire on the default branch regardless.
+    target-branch: "dev"
 
   - package-ecosystem: "maven"
     directory: "/arrow-jdbc-extension"
     schedule:
       interval: "weekly"
+    target-branch: "dev"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    # Version updates ride the dev-first flow (see devops.md); alerts are
+    # unaffected — they fire on the default branch regardless.
+    target-branch: "dev"
