@@ -63,7 +63,7 @@ class _ForkSafetyTestBase:
 class ForkSafetyHsqldbTest(_ForkSafetyTestBase, unittest.TestCase):
     DRIVER_CLASS = 'org.hsqldb.jdbcDriver'
     JDBC_URL = 'jdbc:hsqldb:mem:.'
-    DRIVER_ARGS = ['SA', '']
+    DRIVER_ARGS = ('SA', '')
 
 
 class ForkSafetyMockTest(_ForkSafetyTestBase, unittest.TestCase):
@@ -100,10 +100,10 @@ class _JarPathSpacesTestBase:
 import jaydebeapiarrow
 try:
     conn = jaydebeapiarrow.connect(
-        {repr(driver)},
-        {repr(url)},
-        driver_args={repr(args)},
-        jars={repr(jar_path)}
+        {driver!r},
+        {url!r},
+        driver_args={args!r},
+        jars={jar_path!r}
     )
     print('OK')
     conn.close()
@@ -212,18 +212,18 @@ import jaydebeapiarrow
 
 # First connection starts the JVM normally
 conn1 = jaydebeapiarrow.connect(
-    {repr(driver)},
-    {repr(url)},
-    driver_args={repr(args)}
+    {driver!r},
+    {url!r},
+    driver_args={args!r}
 )
 conn1.close()
 
 # Second connection uses dynamic classpath to load the driver from JAR
 conn2 = jaydebeapiarrow.connect(
-    {repr(driver)},
-    {repr(url)},
-    driver_args={repr(args)},
-    jars={repr(jar)},
+    {driver!r},
+    {url!r},
+    driver_args={args!r},
+    jars={jar!r},
     experimental={{'dynamic_classpath': True}}
 )
 conn2.close()
@@ -244,19 +244,19 @@ import jaydebeapiarrow
 
 # Start JVM with first connection
 conn1 = jaydebeapiarrow.connect(
-    {repr(driver)},
-    {repr(url)},
-    driver_args={repr(args)}
+    {driver!r},
+    {url!r},
+    driver_args={args!r}
 )
 conn1.close()
 
 # Try connecting with explicit jars after JVM start — no experimental flag
 try:
     conn2 = jaydebeapiarrow.connect(
-        {repr(driver)},
-        {repr(url)},
-        driver_args={repr(args)},
-        jars={repr(jar)}
+        {driver!r},
+        {url!r},
+        driver_args={args!r},
+        jars={jar!r}
     )
     conn2.close()
     print('NO_ERROR')
@@ -283,9 +283,9 @@ import jaydebeapiarrow, os
 
 # Start JVM
 conn1 = jaydebeapiarrow.connect(
-    {repr(driver)},
-    {repr(url)},
-    driver_args={repr(args)}
+    {driver!r},
+    {url!r},
+    driver_args={args!r}
 )
 conn1.close()
 
@@ -295,10 +295,10 @@ jaydebeapiarrow._jvm_started_pid = os.getpid() + 99999
 # Without flag — should raise
 try:
     conn2 = jaydebeapiarrow.connect(
-        {repr(driver)},
-        {repr(url)},
-        driver_args={repr(args)},
-        jars={repr(jar)}
+        {driver!r},
+        {url!r},
+        driver_args={args!r},
+        jars={jar!r}
     )
     print('NO_ERROR')
 except jaydebeapiarrow.InterfaceError as e:
@@ -307,10 +307,10 @@ except jaydebeapiarrow.InterfaceError as e:
 # With flag — should succeed
 try:
     conn3 = jaydebeapiarrow.connect(
-        {repr(driver)},
-        {repr(url)},
-        driver_args={repr(args)},
-        jars={repr(jar)},
+        {driver!r},
+        {url!r},
+        driver_args={args!r},
+        jars={jar!r},
         experimental={{'dynamic_classpath': True}}
     )
     conn3.close()
@@ -432,7 +432,7 @@ conn2 = jaydebeapiarrow.connect(
     'org.hsqldb.jdbcDriver',
     'jdbc:hsqldb:mem:.',
     ['SA', ''],
-    jars={repr(hsqldb_jar)},
+    jars={hsqldb_jar!r},
     experimental={{'dynamic_classpath': True}}
 )
 cursor = conn2.cursor()
@@ -532,7 +532,7 @@ conn = jaydebeapiarrow.connect(
     "org.hsqldb.jdbcDriver",
     "jdbc:hsqldb:mem:.",
     ["SA", ""],
-    jars={repr(hsqldb_jar)},
+    jars={hsqldb_jar!r},
 )
 cursor = conn.cursor()
 cursor.execute("CREATE TABLE t_autoload (id INTEGER, name VARCHAR(50))")
@@ -582,7 +582,7 @@ try:
         "org.hsqldb.jdbcDriver",
         "jdbc:hsqldb:mem:.",
         ["SA", ""],
-        jars={repr(hsqldb_jar)},
+        jars={hsqldb_jar!r},
     )
     conn.close()
     print("CONNECT_OK")
@@ -625,7 +625,7 @@ def try_connect():
             "org.hsqldb.jdbcDriver",
             "jdbc:hsqldb:mem:.",
             ["SA", ""],
-            jars={repr(hsqldb_jar)},
+            jars={hsqldb_jar!r},
         )
         conn.close()
         return "CONNECT_OK"
@@ -673,12 +673,12 @@ jpype.startJVM(
 url = "jdbc:hsqldb:mem:."
 args = ["SA", ""]
 conn1 = jaydebeapiarrow.connect(
-    "org.hsqldb.jdbcDriver", url, args, jars={repr(hsqldb_jar)})
+    "org.hsqldb.jdbcDriver", url, args, jars={hsqldb_jar!r})
 class1 = conn1.jconn.getClass()
 conn1.close()
 
 conn2 = jaydebeapiarrow.connect(
-    "org.hsqldb.jdbcDriver", url, args, jars={repr(hsqldb_jar)})
+    "org.hsqldb.jdbcDriver", url, args, jars={hsqldb_jar!r})
 class2 = conn2.jconn.getClass()
 conn2.close()
 
@@ -769,7 +769,7 @@ jpype.startJVM(
 
 conn = jaydebeapiarrow.connect(
     "org.jaydebeapi.mockdriver.Slf4jDependentDriver",
-    "jdbc:jaydebeapi://dummyurl", jars={repr(mock_jar)})
+    "jdbc:jaydebeapi://dummyurl", jars={mock_jar!r})
 conn.jconn.mockStringResult("hello slf4j")
 cursor = conn.cursor()
 cursor.execute("dummy stmt")
@@ -802,7 +802,7 @@ jpype.startJVM(
 
 conn = jaydebeapiarrow.connect(
     "org.jaydebeapi.mockdriver.Slf4jDependentDriver",
-    "jdbc:jaydebeapi://dummyurl", jars={repr(mock_jar)})
+    "jdbc:jaydebeapi://dummyurl", jars={mock_jar!r})
 conn.close()
 
 loader = next(iter(jaydebeapiarrow._dynamic_driver_loaders.values()))
@@ -845,7 +845,7 @@ jpype.startJVM(
 conn = jaydebeapiarrow.connect(
     "org.jaydebeapi.mockdriver.Slf4jDependentDriver",
     "jdbc:jaydebeapi://dummyurl",
-    jars=[{repr(mock_jar)}, {repr(user_slf4j)}])
+    jars=[{mock_jar!r}, {user_slf4j!r}])
 conn.jconn.mockStringResult("user wins")
 cursor = conn.cursor()
 cursor.execute("dummy stmt")
@@ -906,7 +906,7 @@ import jaydebeapiarrow
 conn = jaydebeapiarrow.connect(
     "org.jaydebeapi.mockdriver.MockDriver",
     "jdbc:jaydebeapi://dummyurl",
-    jars={repr(jar)},
+    jars={jar!r},
 )
 conn.close()
 print("DONE")
@@ -925,7 +925,7 @@ import jpype, jaydebeapiarrow
 conn = jaydebeapiarrow.connect(
     "org.jaydebeapi.mockdriver.MockDriver",
     "jdbc:jaydebeapi://dummyurl",
-    jars={repr(jar)},
+    jars={jar!r},
 )
 conn.close()
 factory = jpype.JClass("org.slf4j.LoggerFactory").getILoggerFactory()
@@ -949,8 +949,8 @@ import jpype, jaydebeapiarrow
 conn = jaydebeapiarrow.connect(
     "org.jaydebeapi.mockdriver.MockDriver",
     "jdbc:jaydebeapi://dummyurl",
-    jars={repr(jar)},
-    jvm_args=["-Djava.util.logging.config.file=" + {repr(own)}],
+    jars={jar!r},
+    jvm_args=["-Djava.util.logging.config.file=" + {own!r}],
 )
 conn.close()
 root = jpype.JClass("java.util.logging.Logger").getLogger("")
@@ -959,6 +959,38 @@ print("LEVEL=" + str(root.getLevel()))
             stdout, stderr = self._run_in_subprocess(code, env=self._bare_env())
         self.assertEqual(stdout, 'LEVEL=SEVERE',
                          f'User JUL config not honored.\nstdout: {stdout}\nstderr: {stderr}')
+
+    def test_unsafe_deprecation_warning_suppressed(self):
+        """Issue #166: JDK 24+ (JEP 498) prints a one-time warning when
+        the bundled Arrow/Netty stack first calls a sun.misc.Unsafe
+        memory-access method.  connect() must start the JVM with
+        --sun-misc-unsafe-memory-access=allow (visible in the JVM input
+        arguments on every JDK; JDK <= 22 merely ignores the unknown
+        option), and an execute/fetch cycle must not leak the warning."""
+        jar = self._mock_jar()
+        code = f'''
+import jpype, jaydebeapiarrow
+conn = jaydebeapiarrow.connect(
+    "org.jaydebeapi.mockdriver.MockDriver",
+    "jdbc:jaydebeapi://dummyurl",
+    jars={jar!r},
+)
+args = jpype.java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()
+print("FLAG=" + str(any('--sun-misc-unsafe-memory-access' in str(a) for a in args)))
+conn.jconn.mockType('INTEGER')
+curs = conn.cursor()
+curs.execute("dummy stmt")
+curs.fetchone()
+conn.close()
+'''
+        stdout, stderr = self._run_in_subprocess(code, env=self._bare_env())
+        self.assertIn('FLAG=True', stdout,
+                      '--sun-misc-unsafe-memory-access missing from JVM args.'
+                      f'\nstdout: {stdout}\nstderr: {stderr}')
+        self.assertNotIn('terminally deprecated', stderr,
+                         f'JEP 498 warning leaked to stderr.\nstderr: {stderr}')
+        self.assertNotIn('sun.misc.Unsafe', stderr,
+                         f'JEP 498 warning leaked to stderr.\nstderr: {stderr}')
 
     def test_classpath_order_is_deterministic(self):
         """jars= entries must precede the packaged extension jar on the
@@ -969,7 +1001,7 @@ import jpype, jaydebeapiarrow
 conn = jaydebeapiarrow.connect(
     "org.jaydebeapi.mockdriver.MockDriver",
     "jdbc:jaydebeapi://dummyurl",
-    jars={repr(jar)})
+    jars={jar!r})
 conn.close()
 print("CP=" + jpype.java.lang.System.getProperty("java.class.path"))
 '''
@@ -1011,6 +1043,30 @@ class JulConfigInjectionTest(unittest.TestCase):
         self.assertEqual(
             jaydebeapiarrow._default_jul_config_arg(
                 ['-Djava.util.logging.config.class=com.acme.LogCfg']), [])
+
+
+class UnsafeMemoryAccessInjectionTest(unittest.TestCase):
+    """Skip logic for the default --sun-misc-unsafe-memory-access=allow
+    injection (issue #166)."""
+
+    def test_injected_when_no_user_value(self):
+        self.assertEqual(
+            jaydebeapiarrow._default_unsafe_memory_access_arg(None),
+            ['--sun-misc-unsafe-memory-access=allow'])
+
+    def test_injected_for_unrelated_args(self):
+        args = jaydebeapiarrow._default_unsafe_memory_access_arg(['-Xmx1g'])
+        self.assertEqual(args, ['--sun-misc-unsafe-memory-access=allow'])
+
+    def test_skipped_for_user_allow(self):
+        self.assertEqual(
+            jaydebeapiarrow._default_unsafe_memory_access_arg(
+                ['--sun-misc-unsafe-memory-access=allow']), [])
+
+    def test_skipped_for_user_warn(self):
+        self.assertEqual(
+            jaydebeapiarrow._default_unsafe_memory_access_arg(
+                ['-Xmx1g', '--sun-misc-unsafe-memory-access=warn']), [])
 
 
 # ---------------------------------------------------------------------------
@@ -1105,20 +1161,20 @@ class _ReflectionTestBase:
         import jpype
         Types = jpype.java.sql.Types
         jaydebeapiarrow.DBAPITypeObject._map_jdbc_type_to_dbapi(Types.INTEGER)
-        self.assertTrue(jaydebeapiarrow.NUMBER == int(Types.INTEGER))
-        self.assertTrue(jaydebeapiarrow.NUMBER == int(Types.BIGINT))
-        self.assertTrue(jaydebeapiarrow.NUMBER == int(Types.SMALLINT))
-        self.assertTrue(jaydebeapiarrow.NUMBER == int(Types.TINYINT))
-        self.assertTrue(jaydebeapiarrow.STRING == int(Types.VARCHAR))
-        self.assertTrue(jaydebeapiarrow.STRING == int(Types.CHAR))
-        self.assertTrue(jaydebeapiarrow.DATETIME == int(Types.TIMESTAMP))
-        self.assertTrue(jaydebeapiarrow.DATE == int(Types.DATE))
+        self.assertTrue(int(Types.INTEGER) == jaydebeapiarrow.NUMBER)
+        self.assertTrue(int(Types.BIGINT) == jaydebeapiarrow.NUMBER)
+        self.assertTrue(int(Types.SMALLINT) == jaydebeapiarrow.NUMBER)
+        self.assertTrue(int(Types.TINYINT) == jaydebeapiarrow.NUMBER)
+        self.assertTrue(int(Types.VARCHAR) == jaydebeapiarrow.STRING)
+        self.assertTrue(int(Types.CHAR) == jaydebeapiarrow.STRING)
+        self.assertTrue(int(Types.TIMESTAMP) == jaydebeapiarrow.DATETIME)
+        self.assertTrue(int(Types.DATE) == jaydebeapiarrow.DATE)
 
 
 class ReflectionHsqldbTest(_ReflectionTestBase, unittest.TestCase):
     DRIVER_CLASS = 'org.hsqldb.jdbc.JDBCDriver'
     JDBC_URL = 'jdbc:hsqldb:mem:testreflection.'
-    DRIVER_ARGS = ['SA', '']
+    DRIVER_ARGS = ('SA', '')
 
 
 class ReflectionMockTest(_ReflectionTestBase, unittest.TestCase):

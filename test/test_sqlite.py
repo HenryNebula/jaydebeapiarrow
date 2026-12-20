@@ -35,7 +35,7 @@ class SqlitePyTest(SqliteTestBase, unittest.TestCase):
 
     def connect(self):
         import sqlite3
-        sqlite3.register_adapter(Decimal, lambda d: str(d))
+        sqlite3.register_adapter(Decimal, str)
         sqlite3.register_converter(
             "decimal",
             lambda s: Decimal(s.decode('utf-8')) if s is not None else s)

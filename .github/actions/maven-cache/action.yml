@@ -1,0 +1,27 @@
+name: Maven cache
+description: >
+  Shared ~/.m2/repository cache used by every job that builds the
+  extension/mockdriver JARs. One shared key scheme repo-wide so all jobs
+  populate/consume the same entry.
+
+  The caller passes hashFiles('**/pom.xml') because inside a composite
+  action hashFiles() resolves relative paths against the action's own
+  directory, not the repository root.
+
+  Restore-keys are safe here: ~/.m2 is content-addressed by
+  group:artifact:version, so a fallback entry can only contain older
+  dep sets, never conflicting versions of the same file.
+inputs:
+  pom-hash:
+    description: hashFiles('**/pom.xml') computed by the calling workflow
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Maven cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-maven-${{ inputs.pom-hash }}
+        restore-keys: |
+          ${{ runner.os }}-maven-

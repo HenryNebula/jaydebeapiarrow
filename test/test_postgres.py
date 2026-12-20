@@ -229,16 +229,15 @@ class PostgresTest(IntegrationTestBase, unittest.TestCase):
              "'big':2 'hello':1 'world':3"),
         ]
         for sql, expected in cases:
-            with self.subTest(sql=sql):
-                with self.conn.cursor() as cursor:
-                    cursor.execute(sql)
-                    result = cursor.fetchone()
-                    self.assertIsInstance(result[0], str)
-                    self.assertEqual(result[0], expected)
-                    # Verify cursor.description reports STRING type code
-                    # (OTHER → STRING)
-                    self.assertIs(cursor.description[0][1],
-                                  jaydebeapiarrow.STRING)
+            with self.subTest(sql=sql), self.conn.cursor() as cursor:
+                cursor.execute(sql)
+                result = cursor.fetchone()
+                self.assertIsInstance(result[0], str)
+                self.assertEqual(result[0], expected)
+                # Verify cursor.description reports STRING type code
+                # (OTHER → STRING)
+                self.assertIs(cursor.description[0][1],
+                              jaydebeapiarrow.STRING)
         # NULL in an OTHER column comes back as None
         with self.conn.cursor() as cursor:
             cursor.execute("SELECT NULL::inet")

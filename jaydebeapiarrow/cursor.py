@@ -6,7 +6,12 @@ import datetime
 from decimal import Decimal
 
 import jaydebeapiarrow._bridge as _bridge
-from jaydebeapiarrow._dbapi import DBAPITypeObject, Error, ProgrammingError
+from jaydebeapiarrow._dbapi import (
+    DBAPITypeObject,
+    Error,
+    InterfaceError,
+    ProgrammingError,
+)
 from jaydebeapiarrow.lib.arrow_utils import (
     _import_batch_via_cdata,
     add_pyarrow_batches_to_statement,
@@ -390,7 +395,13 @@ class Cursor:
             # SQLException from the extension, #153). Surface it as a DB-API
             # error like every other JDBC failure instead of a raw Java
             # exception.
-            _bridge._handle_sql_exception()
+            try:
+                _bridge._handle_sql_exception()
+            except InterfaceError as exc:
+                # A JDK 24+ warn/debug-mode class-init failure never names
+                # the option that caused it; translate it.
+                import jaydebeapiarrow
+                jaydebeapiarrow._translate_arrow_init_failure(exc)
         return self._iter
 
     def _jdbc_decimal_info(self):

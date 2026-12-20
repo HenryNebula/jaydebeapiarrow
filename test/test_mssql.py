@@ -1,4 +1,5 @@
 
+import contextlib
 import os
 import unittest
 
@@ -45,11 +46,8 @@ class MSSQLTest(IntegrationTestBase, unittest.TestCase):
         self.sql_file(os.path.join(_THIS_DIR, 'data', 'insert.sql'))
 
     def _cleanup_tables(self):
-        with self.conn.cursor() as cursor:
-            try:
-                cursor.execute("USE test_db")
-            except Exception:
-                pass
+        with self.conn.cursor() as cursor, contextlib.suppress(Exception):
+            cursor.execute("USE test_db")
         super()._cleanup_tables()
 
     def tearDown(self):

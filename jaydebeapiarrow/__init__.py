@@ -428,9 +428,91 @@ def _default_jul_config_arg(jvm_args):
     return [f'-Djava.util.logging.config.file={_DEFAULT_LOGGING_PROPERTIES}']
 
 
+_UNSAFE_MEMORY_ACCESS_OPTION = '--sun-misc-unsafe-memory-access'
+
+# The warn/debug mode a user explicitly requested via jvm_args when
+# connect() started the JVM (None when we injected our own =allow default
+# or the JVM was started externally).  Recorded so the netty-backed
+# Arrow class-init failure those modes can trigger on JDK 24+ (see
+# _translate_arrow_init_failure) is re-raised as an error that names
+# the flag instead of an unexplainable crash.
+_user_unsafe_memory_mode = None
+
+
+def _default_unsafe_memory_access_arg(jvm_args):
+    """JVM args re-enabling sun.misc.Unsafe memory-access methods, or []
+    when the user already chose a mode via jvm_args.
+
+    JDK 24+ (JEP 498) prints a one-time terminal-deprecation warning when
+    the bundled Arrow/Netty stack first calls one of those methods (#166).
+    Arrow still depends on them (arrow-java issue #511 tracks the FFM
+    migration) and upstream recommends this flag, so inject it to keep
+    connect() quiet by default.  The option is unknown to JDK <= 22 and
+    ignored thanks to ignoreUnrecognized=True — the same mechanism that
+    lets the --add-opens args pass on JDK 8.  A user-supplied value always
+    wins; every mode works with the bundled netty-free memory backend
+    (see _translate_arrow_init_failure for the netty-backed exception).
+    """
+    global _user_unsafe_memory_mode
+    for arg in jvm_args or []:
+        if arg.startswith(_UNSAFE_MEMORY_ACCESS_OPTION):
+            mode = arg.partition('=')[2]
+            if mode in ('warn', 'debug'):
+                _user_unsafe_memory_mode = mode
+            return []
+    return [f'{_UNSAFE_MEMORY_ACCESS_OPTION}=allow']
+
+
+_ARROW_INIT_FAILURE_MARKERS = (
+    'ExceptionInInitializerError', 'NoClassDefFoundError')
+
+
+def _translate_arrow_init_failure(exc):
+    """Raise an error naming the Unsafe mode when exc is the JDK 24+
+    netty-backed Arrow class-init failure, else re-raise exc unchanged.
+
+    The bundled extension ships the netty-free arrow-memory-unsafe
+    backend, so this cannot fire for our jar.  It remains as a
+    diagnostic for setups where a netty-backed Arrow memory jar is
+    forced onto the classpath ahead of ours: under an explicit
+    --sun-misc-unsafe-memory-access=warn or =debug on JDK 24+, netty
+    >= 4.1.111 stops tolerating the memory-address probe Arrow's netty
+    memory layer performs during class initialization, and every query
+    dies in an error chain (UnsupportedOperationException ->
+    ExceptionInInitializerError/NoClassDefFoundError) that never
+    mentions the JVM option responsible (upstream arrow-java #728).
+    Only fires when we recorded such a user mode at JVM start, so
+    unrelated driver class-init failures keep their original error.
+    """
+    if _user_unsafe_memory_mode is None:
+        raise exc
+    try:
+        import jpype
+        jvm_major = jpype.getJVMVersion()[0]
+    except Exception:
+        # JVM version unavailable; keep the original error rather than
+        # guessing.
+        jvm_major = None
+    if jvm_major is None or jvm_major < 24:
+        raise exc
+    text = str(exc)
+    if ('UnsupportedOperationException' not in text
+            or not any(marker in text
+                       for marker in _ARROW_INIT_FAILURE_MARKERS)):
+        raise exc
+    raise InterfaceError(
+        f'--sun-misc-unsafe-memory-access={_user_unsafe_memory_mode} is '
+        'not usable with a netty-backed Arrow memory stack on JDK 24+ '
+        '(upstream arrow-java #728): the Arrow memory layer fails to '
+        'initialize. The bundled extension jar is netty-free and works '
+        'under every mode — check whether another arrow-memory-netty jar '
+        'precedes it on the classpath, or see the "sun.misc.Unsafe '
+        'deprecation warnings" note in the usage docs.') from exc
+
+
 def _jdbc_connect_jpype(jclassname, url, driver_args, jars, libs, jvm_args=None, experimental=None):
     import jpype
-    global _jvm_starting, _jvm_started_pid
+    global _jvm_starting, _jvm_started_pid, old_jpype
 
     _experimental = experimental or {}
 
@@ -483,20 +565,7 @@ def _jdbc_connect_jpype(jclassname, url, driver_args, jars, libs, jvm_args=None,
             # section of the usage docs for the -Dfile.encoding=UTF-8
             # workaround.
 
-            # Add-opens for Apache Arrow on Java 9+
-            args.append('--add-opens=java.base/java.nio=ALL-UNNAMED')
-            # Drill's javassist needs reflective access to ClassLoader.defineClass
-            args.append('--add-opens=java.base/java.lang=ALL-UNNAMED')
-            # Default JUL config (WARNING console) unless the user brings
-            # their own java.util.logging configuration.  Injected before
-            # user args: the JVM lets a later duplicate -D win, so an
-            # explicit user value overrides even without the skip check.
-            args.extend(_default_jul_config_arg(jvm_args))
-            # User-supplied extra JVM arguments
-            args.extend(jvm_args or [])
-
             jvm_path = jpype.getDefaultJVMPath()
-            global old_jpype
             if hasattr(jpype, '__version__'):
                 try:
                     ver_match = re.match(r'\d+\.\d+', jpype.__version__)
@@ -506,6 +575,25 @@ def _jdbc_connect_jpype(jclassname, url, driver_args, jars, libs, jvm_args=None,
                             old_jpype = True
                 except ValueError:
                     pass
+
+            # Add-opens for Apache Arrow on Java 9+
+            args.append('--add-opens=java.base/java.nio=ALL-UNNAMED')
+            # Drill's javassist needs reflective access to ClassLoader.defineClass
+            args.append('--add-opens=java.base/java.lang=ALL-UNNAMED')
+            # Default JUL config (WARNING console) unless the user brings
+            # their own java.util.logging configuration.  Injected before
+            # user args: the JVM lets a later duplicate -D win, so an
+            # explicit user value overrides even without the skip check.
+            args.extend(_default_jul_config_arg(jvm_args))
+            # Keep the JDK 24+ (JEP 498) sun.misc.Unsafe terminal-deprecation
+            # warning (#166) out of the logs: the bundled Arrow/Netty stack
+            # still uses those methods.  Not injected on ancient JPype, which
+            # cannot ignore unknown options on JDK <= 22.
+            if not old_jpype:
+                args.extend(_default_unsafe_memory_access_arg(jvm_args))
+            # User-supplied extra JVM arguments
+            args.extend(jvm_args or [])
+
             if old_jpype:
                 jpype.startJVM(jvm_path, *args,
                                classpath=class_path)

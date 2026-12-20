@@ -1,0 +1,32 @@
+name: JDBC driver cache
+description: >
+  Cache for test/jars/ (downloaded by test/download_jdbc_drivers.sh).
+
+  Deliberately exact-key only, NO restore-keys: the download script
+  skips files that already exist, so a fallback entry from an older
+  script version would leave stale driver jars on disk, and the
+  test/jars/* classpath glob would shadow the current driver with
+  them.
+
+  The java8 input selects an isolated namespace: the --java8 flag
+  downloads different driver versions into the same test/jars/ path,
+  so the Java 8 leg must never restore the modern-jar entry (or vice
+  versa).
+
+  The caller passes the script hash (see maven-cache/action.yml for
+  why hashFiles() cannot run here).
+inputs:
+  script-hash:
+    description: hashFiles('test/download_jdbc_drivers.sh') from the caller
+    required: true
+  java8:
+    description: Isolated Java 8 driver namespace (default false)
+    default: false
+runs:
+  using: composite
+  steps:
+    - name: JDBC driver cache
+      uses: actions/cache@v5
+      with:
+        path: test/jars/
+        key: ${{ runner.os }}-jdbc-drivers-${{ inputs.java8 == 'true' && 'java8-' || '' }}${{ inputs.script-hash }}
