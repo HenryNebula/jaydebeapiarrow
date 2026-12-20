@@ -28,7 +28,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v5
         with:
@@ -49,14 +49,14 @@ jobs:
           fi
 
       - name: Checkout production docs (master)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: master
           path: prod
 
       - name: Checkout preview docs (docs branch)
         if: steps.preview.outputs.exists == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: docs
           path: preview
