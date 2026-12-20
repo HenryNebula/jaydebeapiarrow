@@ -16,22 +16,13 @@
   <!-- Pin the transitive artifacts that get shaded into the packaged jar
        to current lines (verified with trivy rootfs scans of the built
        jar; see .github/workflows/dependency-scan.yml):
-       - netty (via arrow-memory-netty): 4.1.108.Final carries
-         CVE-2024-47535 (fixed 4.1.115.Final) and CVE-2025-25193
-         (fixed 4.1.118.Final), both in netty-common.
        - jackson (via arrow-java): 2.17.0 accumulates 16 CVE-2025/2026
          findings across jackson-core/jackson-databind; 2.x maintains
-         compatibility, arrow only uses basic databind parsing. -->
+         compatibility, arrow only uses basic databind parsing.
+       (netty needed no entry: the memory backend below is netty-free,
+       so no io.netty artifact is bundled at all.) -->
   <dependencyManagement>
-    <dependencies>
-      <dependency>
-        <groupId>io.netty</groupId>
-        <artifactId>netty-bom</artifactId>
-        <version>4.1.142.Final</version>
-        <type>pom</type>
-        <scope>import</scope>
-      </dependency>
-      <dependency>
+    <dependencies>      <dependency>
         <groupId>com.fasterxml.jackson</groupId>
         <artifactId>jackson-bom</artifactId>
         <version>2.23.1</version>
@@ -53,6 +44,21 @@
       <groupId>org.apache.arrow</groupId>
       <artifactId>arrow-jdbc</artifactId>
       <version>16.0.0</version>
+      <exclusions>
+        <!-- arrow-jdbc pulls arrow-memory-netty at runtime scope; that
+             netty-backed allocator crashes under an explicit Unsafe
+             memory-access =warn/=debug mode on JDK 24+ (arrow-java
+             #728: netty >= 4.1.111's EmptyByteBuf probe throws; netty
+             4.2 does not fix it either).  We shade the netty-free
+             arrow-memory-unsafe backend instead (declared below) —
+             with the exclusion there is exactly one
+             DefaultAllocationManagerFactory on the classpath and no
+             io.netty classes ship in the jar. -->
+        <exclusion>
+          <groupId>org.apache.arrow</groupId>
+          <artifactId>arrow-memory-netty</artifactId>
+        </exclusion>
+      </exclusions>
     </dependency>
     <!-- https://mvnrepository.com/artifact/com.jakewharton.fliptables/fliptables -->
     <dependency>
@@ -75,9 +81,12 @@
       <artifactId>slf4j-jdk14</artifactId>
       <version>2.0.9</version>
     </dependency>
+    <!-- Netty-free Arrow memory backend (still sun.misc.Unsafe-based, so
+         the JDK 24+ Unsafe =allow mode that connect() injects stays
+         required — #166). -->
     <dependency>
       <groupId>org.apache.arrow</groupId>
-      <artifactId>arrow-memory-netty</artifactId>
+      <artifactId>arrow-memory-unsafe</artifactId>
       <version>16.0.0</version>
     </dependency>
     <dependency>
