@@ -118,7 +118,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-py${{ matrix.python-version }}
         path: hs_err_pid*.log
@@ -137,7 +137,7 @@ jobs:
         done
     - name: Upload service logs
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: svc-logs-py${{ matrix.python-version }}
         path: svc-logs/
@@ -244,7 +244,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-oracle
         path: hs_err_pid*.log
@@ -317,7 +317,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-mssql
         path: hs_err_pid*.log
@@ -391,7 +391,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-trino
         path: hs_err_pid*.log
@@ -470,7 +470,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-db2
         path: hs_err_pid*.log
@@ -567,7 +567,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-java8
         path: hs_err_pid*.log
@@ -625,7 +625,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-jdk21
         path: hs_err_pid*.log
@@ -685,7 +685,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-jdk25
         path: hs_err_pid*.log
@@ -763,7 +763,7 @@ jobs:
       # "exit code 245" = -11 at pytest exit). The runner discards them
       # unless captured here, leaving no diagnostics for the crash.
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: jvm-crash-logs-drill
         path: hs_err_pid*.log
