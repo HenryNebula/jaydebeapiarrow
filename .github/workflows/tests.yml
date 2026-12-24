@@ -70,7 +70,7 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
     - name: Set up JDK
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '11'
         distribution: 'temurin'
@@ -205,7 +205,7 @@ jobs:
       with:
         python-version: '3.14'
     - name: Set up JDK
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '11'
         distribution: 'temurin'
@@ -278,7 +278,7 @@ jobs:
       with:
         python-version: '3.14'
     - name: Set up JDK
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '11'
         distribution: 'temurin'
@@ -353,7 +353,7 @@ jobs:
       with:
         python-version: '3.14'
     - name: Set up JDK
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '11'
         distribution: 'temurin'
@@ -413,7 +413,7 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
     - name: Set up JDK
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '11'
         distribution: 'temurin'
@@ -514,7 +514,7 @@ jobs:
       with:
         python-version: '3.14'
     - name: Set up JDK 8
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '8'
         distribution: 'temurin'
@@ -591,7 +591,7 @@ jobs:
       with:
         python-version: '3.14'
     - name: Set up JDK 21
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '21'
         distribution: 'temurin'
@@ -651,7 +651,7 @@ jobs:
       with:
         python-version: '3.14'
     - name: Set up JDK 25
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '25'
         distribution: 'temurin'
@@ -707,7 +707,7 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
     - name: Set up JDK
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: '11'
         distribution: 'temurin'
