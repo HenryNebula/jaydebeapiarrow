@@ -23,6 +23,21 @@ updates:
     schedule:
       interval: "weekly"
     target-branch: "dev"
+    # Arrow is pinned in lockstep: arrow-jdbc + arrow-c-data +
+    # arrow-memory-unsafe move together (all 16.0.0, shaded into one
+    # jar), so single-artifact bump PRs just mix Arrow versions. And
+    # 17.0.0 is the last Java-8-bytecode line (18+ = Java 11, 20.0.0 =
+    # Java 17), so a cross-major bump drops the Java-8 floor — a
+    # deliberate breaking change that happens as one coordinated manual
+    # move for the next minor release (see #184/#193/#194), never as
+    # piecemeal proposals. Within-line patch/minor bumps stay actionable.
+    ignore:
+      - dependency-name: "org.apache.arrow:arrow-jdbc"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "org.apache.arrow:arrow-c-data"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "org.apache.arrow:arrow-memory-unsafe"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
