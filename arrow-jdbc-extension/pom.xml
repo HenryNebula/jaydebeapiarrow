@@ -79,7 +79,7 @@
     <dependency>
       <groupId>org.slf4j</groupId>
       <artifactId>slf4j-jdk14</artifactId>
-      <version>2.0.9</version>
+      <version>2.0.20</version>
     </dependency>
     <!-- Netty-free Arrow memory backend (still sun.misc.Unsafe-based, so
          the JDK 24+ Unsafe =allow mode that connect() injects stays
