@@ -50,6 +50,43 @@ class TrinoTest(IntegrationTestBase, unittest.TestCase):
         """Trino memory connector does not support DELETE."""
         self.skipTest("Trino memory connector does not support modifying table rows")
 
+    def test_boxed_array_fields(self):
+        """Trino supplies boxed values but has no nested JDBC result set."""
+        from datetime import date
+
+        import pyarrow as pa
+
+        sql = (
+            "SELECT IF(i % 3 = 0, NULL, IF(i % 3 = 1, ARRAY[CAST(i AS INTEGER),NULL], "
+            "CAST(ARRAY[] AS ARRAY(INTEGER)))), "
+            "ARRAY[BIGINT '9223372036854775807',NULL,BIGINT '-1'], "
+            "ARRAY[TINYINT '-128',NULL,TINYINT '127'], "
+            "ARRAY[SMALLINT '-32768',NULL,SMALLINT '32767'], "
+            "ARRAY[REAL '1.25',NULL], ARRAY[DOUBLE '-2.5',NULL], "
+            "ARRAY[TRUE,NULL,FALSE], ARRAY['雪',NULL,''], "
+            "ARRAY[X'0080FF',NULL,X''], "
+            "ARRAY[DATE '1969-12-31', NULL, DATE '2000-02-29'], "
+            "ARRAY[DECIMAL '9007199254740993.25',NULL,DECIMAL '0.00'] "
+            "FROM UNNEST(sequence(1, 2051)) t(i) ORDER BY i")
+        values = (
+            [2**63 - 1, None, -1], [-128, None, 127], [-32768, None, 32767],
+            [1.25, None], [-2.5, None], [True, None, False], ["雪", None, ""],
+            [b"\x00\x80\xff", None, b""], [date(1969, 12, 31), None, date(2000, 2, 29)],
+            [Decimal("9007199254740993.25"), None, Decimal("0.00")],
+        )
+        expected = [([None, [i, None], []][i % 3], *values) for i in range(1, 2052)]
+        with self.conn.cursor() as cursor:
+            cursor.arraysize = 1024
+            cursor.execute(sql)
+            self.assertEqual(cursor.fetchall(), expected)
+            cursor.execute(sql)
+            table = cursor.fetch_arrow_table()
+            table.validate(full=True)
+            self.assertEqual(table.column(1).type, pa.list_(pa.int64()))
+            self.assertEqual(table.column(4).type, pa.list_(pa.float32()))
+            self.assertEqual(table.column(8).type, pa.list_(pa.binary()))
+            self.assertEqual(list(zip(*(c.to_pylist() for c in table.columns))), expected)
+
     def test_numeric_types(self):
         """Trino memory connector does not support INSERT INTO ... VALUES — use CTAS instead."""
         with self.conn.cursor() as cursor:

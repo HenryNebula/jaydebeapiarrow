@@ -18,6 +18,7 @@
 package org.jaydebeapiarrow.extension.consumer;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -89,7 +90,7 @@ public class DecimalConsumer {
         public void consume(ResultSet resultSet) throws SQLException {
             try {
                 BigDecimal bd = getCleanBigDecimal(resultSet, columnIndexInResultSet);
-                if (!resultSet.wasNull()) {
+                if (bd != null) {
                     bd = bd.setScale(scale, roundingMode);
                     validateDecimalFitsVector(bd, precision);
                     writer.set(currentIndex, bd);
@@ -167,7 +168,15 @@ public class DecimalConsumer {
             return new DecimalWriter() {
                 @Override
                 public void set(int index, BigDecimal value) {
-                    decimalVector.set(index, value);
+                    // The caller already matched the vector scale and checked
+                    // the precision. Up to 18 decimal digits always fit in a
+                    // signed long, so Arrow can write the unscaled value
+                    // directly without making a byte array for every cell.
+                    if (value.precision() <= 18) {
+                        decimalVector.set(index, value.unscaledValue().longValue());
+                    } else {
+                        decimalVector.set(index, value);
+                    }
                 }
             };
         }
@@ -217,6 +226,9 @@ public class DecimalConsumer {
         // exact binary expansion from new BigDecimal(double).
         if (obj instanceof Double || obj instanceof Float) {
             return BigDecimal.valueOf(((Number) obj).doubleValue());
+        }
+        if (obj instanceof BigInteger) {
+            return new BigDecimal((BigInteger) obj);
         }
         if (obj instanceof Number) {
             return BigDecimal.valueOf(((Number) obj).longValue());

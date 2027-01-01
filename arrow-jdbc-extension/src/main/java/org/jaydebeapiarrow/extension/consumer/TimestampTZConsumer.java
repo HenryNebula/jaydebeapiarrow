@@ -26,7 +26,6 @@ import org.jaydebeapiarrow.extension.TimeUtils;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Calendar;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 
 /**
@@ -58,22 +57,21 @@ public abstract class TimestampTZConsumer {
      * Nullable consumer for timestamp.
      */
     static class NullableTimestampConsumer extends BaseConsumer<TimeStampMicroTZVector> {
-        protected final Calendar calendar;
-        private final AtomicBoolean useLegacy = new AtomicBoolean(false);
+        private final TimeUtils.TimestampReader reader;
 
         /**
          * Instantiate a TimestampConsumer.
          */
         public NullableTimestampConsumer(TimeStampMicroTZVector vector, int index, Calendar calendar) {
             super(vector, index);
-            this.calendar = calendar;
+            this.reader = new TimeUtils.TimestampReader(calendar);
 
         }
 
         @Override
         public void consume(ResultSet resultSet) throws SQLException {
-            long microTimeStamp = TimeUtils.parseTimestampAsMicroSeconds(resultSet, columnIndexInResultSet, calendar, useLegacy);
-            if (!resultSet.wasNull()) {
+            long microTimeStamp = reader.read(resultSet, columnIndexInResultSet);
+            if (TimeUtils.isPresent(resultSet, microTimeStamp)) {
                 // for fixed width vectors, we have allocated enough memory proactively,
                 // so there is no need to call the setSafe method here.
                 vector.set(currentIndex, microTimeStamp);
@@ -87,22 +85,21 @@ public abstract class TimestampTZConsumer {
      */
     static class NonNullableTimestampConsumer extends BaseConsumer<TimeStampMicroTZVector> {
 
-        protected final Calendar calendar;
-        private final AtomicBoolean useLegacy = new AtomicBoolean(false);
+        private final TimeUtils.TimestampReader reader;
 
         /**
          * Instantiate a TimestampConsumer.
          */
         public NonNullableTimestampConsumer(TimeStampMicroTZVector vector, int index, Calendar calendar) {
             super(vector, index);
-            this.calendar = calendar;
+            this.reader = new TimeUtils.TimestampReader(calendar);
         }
 
         @Override
         public void consume(ResultSet resultSet) throws SQLException {
             // for fixed width vectors, we have allocated enough memory proactively,
             // so there is no need to call the setSafe method here.
-            long microTimeStamp = TimeUtils.parseTimestampAsMicroSeconds(resultSet, columnIndexInResultSet, calendar, useLegacy);
+            long microTimeStamp = reader.read(resultSet, columnIndexInResultSet);
             vector.set(currentIndex, microTimeStamp);
             currentIndex++;
         }

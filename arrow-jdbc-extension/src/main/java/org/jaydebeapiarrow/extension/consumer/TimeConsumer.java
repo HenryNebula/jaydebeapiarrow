@@ -64,7 +64,7 @@ public abstract class TimeConsumer {
 
         public void consume(ResultSet resultSet) throws SQLException {
             int millis = TimeUtils.parseTimeAsMilliSeconds(resultSet, columnIndexInResultSet, null, useLegacy);
-            if (!resultSet.wasNull()) {
+            if (TimeUtils.isPresent(resultSet, millis)) {
                 vector.set(this.currentIndex, millis);
             }
             ++this.currentIndex;

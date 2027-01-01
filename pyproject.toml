@@ -44,6 +44,7 @@ dependencies = [
 Homepage = "https://github.com/HenryNebula/jaydebeapiarrow"
 
 [project.optional-dependencies]
+fast = ["numpy>=1.23"]
 pandas = ["pandas"]
 
 [dependency-groups]
@@ -53,6 +54,7 @@ dev = [
     "jaydebeapi>=1.2.3",
     "mkdocs>=1.6",
     "mkdocs-material>=9.0",
+    "numpy>=1.23",
     "psycopg2-binary>=2.9.12",
     "pytest>=8.4.2",
     "pytest-xdist>=3.8.0",

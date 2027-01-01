@@ -101,6 +101,30 @@ class SqliteXerialTest(SqliteTestBase, unittest.TestCase):
 
     JDBC_SUPPORT_TEMPORAL_TYPE = True
 
+    def test_mixed_integer_widths(self):
+        # SQLite can hold different integer widths in the same column.
+        # A small first value must not truncate a later 64-bit one.
+        import pyarrow as pa
+
+        tail = [1, -(2**31), 2**31 - 1, 2**31, -(2**31) - 1, 2**32 + 1,
+                -(2**63), 2**63 - 1, None]
+        query = (
+            "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL "
+            "SELECT i+1 FROM s WHERE i < 1024) SELECT i FROM s "
+            + " ".join(f"UNION ALL SELECT {n if n is not None else 'NULL'}" for n in tail))
+        with self.conn.cursor() as cur:
+            cur.execute(query)
+            self.assertEqual(cur.fetchall(), [(x,) for x in [*range(1, 1025), *tail]])
+            cur.execute(query)
+            stream = cur.fetch_arrow_batches()
+            first = next(stream)
+            stream.close()
+            self.assertEqual(first.column(0).to_pylist(), list(range(1, 1025)))
+            self.assertEqual(first.column(0).type, pa.int64())
+            after = cur.fetch_arrow_table()
+            self.assertEqual(after.column(0).type, pa.int64())
+            self.assertEqual(after.column(0).to_pylist(), tail)
+
     def connect(self):
         #http://bitbucket.org/xerial/sqlite-jdbc
         # sqlite-jdbc-3.7.2.jar
@@ -130,6 +154,52 @@ class SqliteXerialTest(SqliteTestBase, unittest.TestCase):
         """SQLite Xerial JDBC truncates microseconds via date_string_format."""
         self.skipTest("SQLite Xerial JDBC truncates microsecond precision")
 
+    def test_nullable_expression_across_batch_boundaries(self):
+        # The Xerial driver can report a new JDBC type on rows where a CASE
+        # expression is NULL. Keep the result schema from its first row.
+        query = (
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL "
+            "SELECT i+1 FROM seq WHERE i < 4100) "
+            "SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE i * 0.25 END AS metric, "
+            "CASE WHEN i % 4 = 0 THEN NULL ELSE CAST(i AS TEXT) END AS label "
+            "FROM seq")
+        expected = [
+            (i, i / 4 if i % 3 else None, str(i) if i % 4 else None)
+            for i in range(1, 4101)
+        ]
+        with self.conn.cursor() as cursor:
+            cursor.arraysize = 1024
+            cursor.execute(query)
+            self.assertEqual(cursor.fetchall(), expected)
+            cursor.execute(query)
+            batches = list(cursor.fetch_arrow_batches())
+        self.assertEqual([b.num_rows for b in batches], [1024, 1024, 1024, 1024, 4])
+        rows = []
+        for batch in batches:
+            batch.validate(full=True)
+            rows.extend(zip(*(col.to_pylist() for col in batch.columns)))
+        self.assertEqual(rows, expected)
+
+    def test_resume_at_null_preserves_expression_types(self):
+        # Xerial reports NUMERIC at the cursor's current position (a NULL).
+        # Closing and resuming must preserve the original UTF-8 type.
+        query = (
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL "
+            "SELECT i+1 FROM seq WHERE i < 2051) "
+            "SELECT CASE WHEN i % 4 = 0 THEN NULL ELSE CAST(i AS TEXT) END AS label "
+            "FROM seq")
+        expected = [(str(i) if i % 4 else None,) for i in range(1025, 2052)]
+        with self.conn.cursor() as cursor:
+            cursor.execute(query)
+            stream = cursor.fetch_arrow_batches()
+            first = next(stream)
+            self.assertEqual(first.num_rows, 1024)
+            self.assertIsNone(first.column(0)[1023].as_py())
+            stream.close()
+            self.assertIsNone(cursor._iter)
+            self.assertEqual(cursor.fetchall(), expected)
+            self.assertIsNone(cursor._resume_plan)
+
     def test_text_in_non_standard_declared_column(self):
         """Columns declared with an unrecognized type name (e.g. JSON) are
         reported as NUMERIC by sqlite-jdbc; text values must come back as
@@ -140,6 +210,11 @@ class SqliteXerialTest(SqliteTestBase, unittest.TestCase):
                 cursor.execute("INSERT INTO weird_types VALUES ('{\"x\": 1}')")
                 cursor.execute("SELECT js FROM weird_types")
                 self.assertEqual(cursor.fetchone()[0], '{"x": 1}')
+                # The e in this text must not be parsed as a decimal exponent.
+                cursor.execute("UPDATE weird_types SET js = '{\"name\": \"item\"}'")
+                cursor.execute("SELECT js FROM weird_types")
+                table = cursor.fetch_arrow_table()
+                self.assertEqual(table.column(0).to_pylist(), ['{"name": "item"}'])
                 # numeric text in the same column still restores to Decimal
                 cursor.execute("UPDATE weird_types SET js = '1.50'")
                 cursor.execute("SELECT js FROM weird_types")

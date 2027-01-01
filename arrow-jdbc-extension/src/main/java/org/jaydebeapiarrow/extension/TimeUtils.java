@@ -6,126 +6,141 @@ import java.sql.*;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Calendar;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-/**
- * Utility class for parsing temporal values from JDBC ResultSets into Arrow-compatible
- * microsecond/millisecond representations.
- *
- * Timezone strategy: All timestamps are normalized to UTC. For timezone-aware
- * columns (TIMESTAMP_WITH_TIMEZONE), the JDBC driver performs TZ conversion when
- * getTimestamp(column, calendar) is called with a UTC Calendar. For timezone-naive
- * columns (TIMESTAMP), the raw local time is interpreted as-is.
- */
+/** Read timezone-aware timestamps as instants and naive timestamps as local date and time. */
 public class TimeUtils {
 
-    private static final Logger logger = Logger.getLogger(ExplicitTypeMapper.class.getName());
+    private static final Logger logger = Logger.getLogger(TimeUtils.class.getName());
 
-    public static long parseDateAsMilliSeconds(ResultSet resultSet, int columnIndexInResultSet, Calendar calendar, AtomicBoolean useLegacy) throws SQLException {
-        if (useLegacy.get()) {
-            return parseDateLegacy(resultSet, columnIndexInResultSet, calendar);
-        }
-        try {
-            LocalDate date = resultSet.getObject(columnIndexInResultSet, LocalDate.class);
-            if (date != null) {
-                return date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+    // A zero can mean midnight, the epoch, or SQL NULL.
+    public static boolean isPresent(ResultSet rows, long ticks) throws SQLException {
+        return ticks != 0 || !rows.wasNull();
+    }
+
+    private static void fallback(AtomicBoolean useLegacy, Throwable failure, String getter)
+            throws SQLException {
+        if (failure instanceof SQLException) {
+            SQLException error = (SQLException) failure;
+            String state = error.getSQLState();
+            // Never retry a disconnected, cancelled or timed-out statement.
+            if (error instanceof SQLTimeoutException || error instanceof SQLRecoverableException
+                    || error instanceof SQLTransientConnectionException
+                    || error instanceof SQLNonTransientConnectionException
+                    || (state != null && state.startsWith("08"))
+                    || "57014".equals(state) || "HY008".equals(state) || "70100".equals(state)
+                    || "HYT00".equals(state) || "HYT01".equals(state) || "S1T00".equals(state)) {
+                throw error;
             }
-            return 0;
         }
-        catch (SQLException e) {
-            if (useLegacy.compareAndSet(false, true)) {
-                logger.log(Level.WARNING, "Can not consume date using getObject (possibly due to lack of support for LocalDate). Falling back to legacy consumption.", e);
-            }
-            return parseDateLegacy(resultSet, columnIndexInResultSet, calendar);
-        }
-        catch (NullPointerException e) {
-            // DB2's JDBC driver can throw NPE from getObject(..., LocalDate.class)
-            // when the value is SQL NULL. Fall back to getDate(), which reports
-            // null through ResultSet.wasNull().
-            useLegacy.compareAndSet(false, true);
-            return parseDateLegacy(resultSet, columnIndexInResultSet, calendar);
+        // Older drivers can throw a plain SQLException for JDBC 4.2 getters.
+        // Db2 can throw a NullPointerException when a typed getter reads NULL.
+        if (useLegacy.compareAndSet(false, true) && !(failure instanceof NullPointerException)) {
+            logger.log(Level.FINE, "JDBC 4.2 temporal conversion unavailable. Using " + getter, failure);
         }
     }
 
-    private static long parseDateLegacy(ResultSet resultSet, int columnIndexInResultSet, Calendar calendar) throws SQLException {
-        Date date = resultSet.getDate(columnIndexInResultSet, calendar != null ? calendar : JdbcToArrowUtils.getUtcCalendar());
-        if (date != null) {
-            return date.getTime();
+    public static long parseDateAsMilliSeconds(ResultSet rows, int column, Calendar calendar,
+                                               AtomicBoolean useLegacy) throws SQLException {
+        if (!useLegacy.get()) {
+            try {
+                LocalDate date = rows.getObject(column, LocalDate.class);
+                return date == null ? 0 : date.toEpochDay() * 86_400_000L;
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError | NullPointerException e) {
+                fallback(useLegacy, e, "getDate");
+            }
         }
-        return 0;
+        Date date = rows.getDate(column, calendar != null ? calendar : JdbcToArrowUtils.getUtcCalendar());
+        return date == null ? 0 : date.getTime();
     }
 
-    public static int parseTimeAsMilliSeconds(ResultSet resultSet, int columnIndexInResultSet, Calendar calendar, AtomicBoolean useLegacy) throws SQLException {
-        if (useLegacy.get()) {
-            return parseTimeLegacy(resultSet, columnIndexInResultSet, calendar);
-        }
-        try {
-            LocalTime time = resultSet.getObject(columnIndexInResultSet, LocalTime.class);
-            if (time != null) {
-                return time.toSecondOfDay() * 1000;
+    public static int parseTimeAsMilliSeconds(ResultSet rows, int column, Calendar calendar,
+                                              AtomicBoolean useLegacy) throws SQLException {
+        if (!useLegacy.get()) {
+            try {
+                LocalTime time = rows.getObject(column, LocalTime.class);
+                return time == null ? 0 : (int) (time.toNanoOfDay() / 1_000_000L);
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError | NullPointerException e) {
+                fallback(useLegacy, e, "getTime");
             }
-            return 0;
         }
-        catch (SQLException e) {
-            if (useLegacy.compareAndSet(false, true)) {
-                logger.log(Level.WARNING, "Can not consume time using getObject (possibly due to lack of support for LocalTime). Falling back to legacy consumption.", e);
+        Time time = rows.getTime(column);
+        return time == null ? 0
+                : time.toLocalTime().toSecondOfDay() * 1000 + (int) Math.floorMod(time.getTime(), 1000L);
+    }
+
+    /** A column owns its mutable JDBC calendar. Naive readers only need one for legacy drivers. */
+    public static final class TimestampReader {
+        private final boolean zoned;
+        private final AtomicBoolean useLegacy;
+        private Calendar calendar;
+
+        public TimestampReader(Calendar calendar) {
+            this(calendar, new AtomicBoolean());
+        }
+
+        private TimestampReader(Calendar calendar, AtomicBoolean useLegacy) {
+            this.zoned = calendar != null;
+            this.calendar = calendar;
+            this.useLegacy = useLegacy;
+        }
+
+        public long read(ResultSet rows, int column) throws SQLException {
+            if (useLegacy.get()) return readLegacy(rows, column);
+            long seconds;
+            int nanos;
+            try {
+                if (zoned) {
+                    OffsetDateTime value = rows.getObject(column, OffsetDateTime.class);
+                    if (value == null) return 0;
+                    seconds = value.toEpochSecond();
+                    nanos = value.getNano();
+                } else {
+                    LocalDateTime value = rows.getObject(column, LocalDateTime.class);
+                    if (value == null) return 0;
+                    seconds = value.toEpochSecond(ZoneOffset.UTC);
+                    nanos = value.getNano();
+                }
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError | NullPointerException e) {
+                fallback(useLegacy, e, "getTimestamp");
+                return readLegacy(rows, column);
             }
-            return parseTimeLegacy(resultSet, columnIndexInResultSet, calendar);
+            // An out-of-range value is a conversion error. Retrying a
+            // legacy getter can silently wrap or reinterpret it.
+            return toMicros(seconds, nanos);
         }
-        catch (NullPointerException e) {
-            // DB2's JDBC driver can throw NPE from getObject(..., LocalTime.class)
-            // when the value is SQL NULL. Fall back to getTime(), which reports
-            // null through ResultSet.wasNull().
-            useLegacy.compareAndSet(false, true);
-            return parseTimeLegacy(resultSet, columnIndexInResultSet, calendar);
+
+        private long readLegacy(ResultSet rows, int column) throws SQLException {
+            if (calendar == null) calendar = JdbcToArrowUtils.getUtcCalendar();
+            Timestamp value = rows.getTimestamp(column, calendar);
+            return value == null ? 0
+                    : toMicros(Math.floorDiv(value.getTime(), 1000L), value.getNanos());
+        }
+
+        private static long toMicros(long seconds, int nanos) throws SQLDataException {
+            long fraction = nanos / 1000;
+            // For the earliest representable instant, seconds * 1e6 alone
+            // underflows. Move one whole second into the fractional term.
+            if (seconds < 0) {
+                seconds++;
+                fraction -= 1_000_000L;
+            }
+            try {
+                return Math.addExact(Math.multiplyExact(seconds, 1_000_000L), fraction);
+            } catch (ArithmeticException overflow) {
+                throw new SQLDataException("Timestamp outside Arrow microsecond range", "22008", overflow);
+            }
         }
     }
 
-    private static int parseTimeLegacy(ResultSet resultSet, int columnIndexInResultSet, Calendar calendar) throws SQLException {
-        Time time = resultSet.getTime(columnIndexInResultSet);
-        if (time != null) {
-            return time.toLocalTime().toSecondOfDay() * 1000;
-        }
-        return 0;
-    }
-
-    public static long parseTimestampAsMicroSeconds(ResultSet resultSet, int columnIndexInResultSet, Calendar calendar, AtomicBoolean useLegacy) throws SQLException {
-        if (useLegacy.get()) {
-            return parseTimestampLegacy(resultSet, columnIndexInResultSet, calendar);
-        }
-        try {
-            LocalDateTime timestamp = resultSet.getObject(columnIndexInResultSet, LocalDateTime.class);
-            if (timestamp != null) {
-                int fractionalMicroSeconds = timestamp.getNano() / 1000;
-                long integralMicroSeconds = timestamp.toEpochSecond(ZoneOffset.UTC) * 1_000_000L;
-                return integralMicroSeconds + fractionalMicroSeconds;
-            }
-            return 0;
-        }
-        catch (SQLException e) {
-            if (useLegacy.compareAndSet(false, true)) {
-                logger.log(Level.WARNING, "Can not consume timestamp using getObject (possibly due to lack of support for LocalDateTime). Falling back to legacy consumption.", e);
-            }
-            return parseTimestampLegacy(resultSet, columnIndexInResultSet, calendar);
-        }
-        catch (NullPointerException e) {
-            // DB2's JDBC driver can throw NPE from getObject(..., LocalDateTime.class)
-            // when the value is SQL NULL. Fall back to getTimestamp(), which reports
-            // null through ResultSet.wasNull().
-            useLegacy.compareAndSet(false, true);
-            return parseTimestampLegacy(resultSet, columnIndexInResultSet, calendar);
-        }
-    }
-
-    private static long parseTimestampLegacy(ResultSet resultSet, int columnIndexInResultSet, Calendar calendar) throws SQLException {
-        Timestamp timestamp = resultSet.getTimestamp(columnIndexInResultSet, calendar != null ? calendar : JdbcToArrowUtils.getUtcCalendar());
-        if (timestamp != null) {
-            return timestamp.getTime() * 1000 + (timestamp.getNanos() / 1000) % 1000;
-        }
-        return 0;
+    /** Compatibility entry point for callers that manage their own fallback flag. */
+    public static long parseTimestampAsMicroSeconds(ResultSet rows, int column, Calendar calendar,
+                                                   AtomicBoolean useLegacy) throws SQLException {
+        return new TimestampReader(calendar, useLegacy).read(rows, column);
     }
 }

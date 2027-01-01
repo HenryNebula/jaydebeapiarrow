@@ -343,6 +343,39 @@ class PostgresTest(IntegrationTestBase, unittest.TestCase):
             finally:
                 cursor.execute("DROP TABLE test_array_type")
 
+    def test_unbounded_numeric_arrow_mixed_scales(self):
+        from decimal import Decimal
+
+        import pyarrow as pa
+
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT n FROM (VALUES (1, 12345::numeric), (2, NULL), "
+                "(3, -0.123::numeric), (4, 0.0000001::numeric)) AS t(i,n) ORDER BY i")
+            table = cursor.fetch_arrow_table()
+        table.validate(full=True)
+        self.assertEqual(table.column(0).type, pa.decimal256(12, 7))
+        self.assertEqual(table.column(0).to_pylist(),
+                         [Decimal(12345), None, Decimal("-0.123"), Decimal("1E-7")])
+
+    def test_bulk_integer_arrays(self):
+        sql = (
+            "SELECT i, ARRAY[i, NULL, -i], CASE WHEN i % 7 = 0 THEN NULL "
+            "WHEN i % 7 = 1 THEN ARRAY[]::bigint[] "
+            "ELSE ARRAY[9007199254740992+i, NULL, -9007199254740992-i] END "
+            "FROM generate_series(1, 10001) i ORDER BY i")
+        expected = [
+            (i, [i, None, -i], None if i % 7 == 0 else [] if i % 7 == 1
+             else [2**53 + i, None, -(2**53) - i]) for i in range(1, 10002)
+        ]
+        with self.conn.cursor() as cursor:
+            cursor.execute(sql)
+            self.assertEqual(cursor.fetchall(), expected)
+            cursor.execute(sql)
+            table = cursor.fetch_arrow_table()
+        table.validate(full=True)
+        self.assertEqual(list(zip(*(c.to_pylist() for c in table.columns))), expected)
+
     def test_array_parameter_binding(self):
         """Python list parameters should be bindable as SQL ARRAYs."""
         with self.conn.cursor() as cursor:
@@ -378,3 +411,220 @@ class PostgresTest(IntegrationTestBase, unittest.TestCase):
         # ACCOUNT_ID_TZ (TIMESTAMPTZ) should be timezone-aware (UTC)
         self.assertEqual(result[1], datetime(2024, 6, 15, 10, 30, 0, tzinfo=timezone.utc))
         self.assertIsNotNone(result[1].tzinfo)
+
+    def test_postgres_wire_formats(self):
+        """Preserve values in both text and binary pgjdbc results."""
+        import math
+
+        sql = """
+            SELECT ts, s::varchar, s::text, payload, d::float8
+            FROM (VALUES
+                ('0001-01-01'::timestamp, 'café 東京 🦋', decode('00ff', 'hex'), '-0'),
+                ('1500-02-28 14:15:16.01', '', ''::bytea, '-Infinity'),
+                (NULL, NULL, NULL, NULL),
+                ('1969-12-31 23:59:59.999999', 'a ', decode('80', 'hex'), '5e-324'),
+                ('2000-02-29 00:00:00.000001', 'tail', NULL, '1.7976931348623157e308')
+            ) AS data(ts, s, payload, d)
+        """
+        expected = [
+            (datetime(1, 1, 1), 'café 東京 🦋', 'café 東京 🦋', b'\x00\xff', -0.0),
+            (datetime(1500, 2, 28, 14, 15, 16, 10000), '', '', b'', -float("inf")),
+            (None, None, None, None, None),
+            (datetime(1969, 12, 31, 23, 59, 59, 999999), 'a ', 'a ', b'\x80', 5e-324),
+            (datetime(2000, 2, 29, 0, 0, 0, 1), 'tail', 'tail', None, 1.7976931348623157e308),
+        ]
+        for binary in (False, True):
+            with self.subTest(binary=binary), self.conn.cursor() as cursor:
+                self.conn.jconn.setPrepareThreshold(int(binary))
+                self.conn.jconn.setForceBinary(binary)
+                cursor.execute(sql)
+                self.assertEqual(cursor._meta.getFormat(1), int(binary))
+                rows = cursor.fetchall()
+                self.assertEqual(rows, expected)
+                self.assertEqual(math.copysign(1.0, rows[0][-1]), -1.0)
+
+                cursor.execute("SELECT 'NaN'::float8, NULL::float8")
+                nan, sql_null = cursor.fetchone()
+                self.assertTrue(math.isnan(nan))
+                self.assertIsNone(sql_null)
+
+    def test_timestamps_outside_python_range(self):
+        """BC and five-digit years fall outside the common four-digit ISO form."""
+        import pyarrow as pa
+
+        for binary in (False, True):
+            with self.subTest(binary=binary), self.conn.cursor() as cursor:
+                self.conn.jconn.setPrepareThreshold(int(binary))
+                self.conn.jconn.setForceBinary(binary)
+                cursor.execute(
+                    "SELECT timestamp '0001-12-31 23:59:59.999999 BC', "
+                    "timestamp '10000-01-01'")
+                table = cursor.fetch_arrow_table()
+                micros = [c.cast(pa.int64())[0].as_py() for c in table.columns]
+                # One microsecond before Python's minimum datetime and one
+                # microsecond after its maximum, relative to the Unix epoch.
+                self.assertEqual(micros, [-62135596800000001, 253402300800000000])
+
+    def test_double_bits_and_timestamp_fractions(self):
+        import struct
+        from datetime import timedelta
+
+        # Cover widely varying exponents and fractional widths, including
+        # negative epoch values. float8send exposes the stored bits.
+        sql = """
+            SELECT v, float8send(v),
+                   timestamp '1960-02-29' + i * interval '1 day 0.000457 seconds',
+                   CASE WHEN i % 31 = 0 THEN NULL ELSE i::text END
+            FROM (
+                SELECT i, sin(i) * power(10.0::float8, i % 601 - 300) AS v
+                FROM generate_series(0, 4100) i
+            ) t ORDER BY t.i
+        """
+        for binary in (False, True):
+            with self.subTest(binary=binary), self.conn.cursor() as cursor:
+                self.conn.jconn.setPrepareThreshold(int(binary))
+                self.conn.jconn.setForceBinary(binary)
+                cursor.execute("SET extra_float_digits = 3")
+                cursor.execute(sql)
+                self.assertEqual(cursor._meta.getFormat(1), int(binary))
+                table = cursor.fetch_arrow_table()
+                table.validate(full=True)
+                self.assertEqual(table.num_rows, 4101)
+                for i, row in enumerate(zip(*(c.to_pylist() for c in table.columns))):
+                    value, bits, stamp, label = row
+                    self.assertEqual(struct.pack(">d", value), bits)
+                    self.assertEqual(stamp, datetime(1960, 2, 29)
+                                     + timedelta(days=i, microseconds=457 * i))
+                    self.assertEqual(label, str(i) if i % 31 else None)
+
+    def test_timestamp_overflow_does_not_wrap(self):
+        for binary in (False, True):
+            self.conn.jconn.setPrepareThreshold(int(binary))
+            self.conn.jconn.setForceBinary(binary)
+            for value in ("infinity", "-infinity", "294276-12-31 12:58:47.999999"):
+                with self.subTest(binary=binary, value=value), self.conn.cursor() as cursor:
+                    cursor.execute(f"SELECT timestamp '{value}'")
+                    with self.assertRaisesRegex(
+                        jaydebeapiarrow.DatabaseError, "outside Arrow microsecond range"
+                    ):
+                        cursor.fetch_arrow_table()
+                    cursor.execute("SELECT timestamp '1970-01-01'")
+                    self.assertEqual(cursor.fetchone(), (datetime(1970, 1, 1),))
+
+    def test_max_field_size_keeps_driver_truncation(self):
+        from jaydebeapiarrow.lib.arrow_utils import (
+            _next_record_batch,
+            convert_jdbc_rs_to_arrow_iterator,
+        )
+
+        with self.conn.jconn.prepareStatement("SELECT 'a雪b'::text") as statement:
+            statement.setMaxFieldSize(2)
+            with statement.executeQuery() as rs:
+                self.assertTrue(rs.next())
+                expected = rs.getString(1)
+            with statement.executeQuery() as rs, convert_jdbc_rs_to_arrow_iterator(rs) as it:
+                batch = _next_record_batch(it)
+                batch.validate(full=True)
+                self.assertEqual(batch.column(0).to_pylist(), [expected])
+
+    def test_export_memory_released_after_retained_batches(self):
+        """The consumer owns vector buffers until their last Python reference dies."""
+        import gc
+
+        import jpype
+
+        allocator = jpype.JClass(
+            "org.jaydebeapiarrow.extension.AllocatorSingleton").getExportAllocator()
+        gc.collect()
+        before = allocator.getAllocatedMemory()
+        with self.conn.cursor() as cursor:
+            cursor.execute("SELECT i, i::text FROM generate_series(1, 70000) i")
+            batches = list(cursor.fetch_arrow_batches())
+        self.assertGreater(len(batches), 1)
+        self.assertEqual(batches[0].column(1)[0].as_py(), "1")
+        self.assertEqual(batches[-1].column(1)[-1].as_py(), "70000")
+        self.assertGreater(allocator.getAllocatedMemory(), before)
+        del batches
+        gc.collect()
+        self.assertEqual(allocator.getAllocatedMemory(), before)
+
+    def test_bulk_fetchall_preserves_order_and_buffered_rows(self):
+        sql = """
+            SELECT i AS x, 9007199254740992::bigint + i AS x,
+                   CASE WHEN i % 3 = 0 THEN NULL ELSE '雪'::text END,
+                   timestamp '1969-12-31 23:59:59.999999'
+            FROM generate_series(1, 65536) i ORDER BY i
+        """
+        expected = [
+            (i, 9007199254740992 + i, '雪' if i % 3 else None,
+             datetime(1969, 12, 31, 23, 59, 59, 999999))
+            for i in range(1, 65537)
+        ]
+        with self.conn.cursor() as cursor:
+            cursor.execute(sql)
+            self.assertEqual(cursor.fetchall(), expected)
+            self.assertIsNone(cursor._iter)
+            self.assertEqual(cursor.fetchall(), [])
+            cursor.execute(sql)
+            self.assertEqual(cursor.fetchone(), expected[0])
+            self.assertEqual(cursor.fetchmany(600), expected[1:601])
+            self.assertEqual(cursor.fetchall(), expected[601:])
+            self.assertIsNone(cursor._iter)
+
+    def test_bulk_conversion_error_closes_iterator(self):
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT CASE WHEN i <= 1024 THEN timestamp '2020-01-01' "
+                "ELSE timestamp '10000-01-01' END FROM generate_series(1, 35000) i")
+            with self.assertRaises(OverflowError):
+                cursor.fetchall()
+            self.assertIsNone(cursor._iter)
+            cursor.execute("SELECT 42")
+            self.assertEqual(cursor.fetchall(), [(42,)])
+
+    def test_bulk_outer_join_not_null_columns(self):
+        # pgjdbc exposes source-column nullability even on an outer join.
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                "CREATE TEMP TABLE rhs (id INT NOT NULL, f DOUBLE PRECISION NOT NULL, "
+                "b BOOLEAN NOT NULL, s TEXT NOT NULL, d DECIMAL(10,2) NOT NULL, "
+                "v BYTEA NOT NULL, ts TIMESTAMP NOT NULL)")
+            cursor.execute(
+                "INSERT INTO rhs SELECT i, 0, false, '', 0, decode('00ff', 'hex'), "
+                "timestamp '1970-01-01' FROM generate_series(1,4100,2) i")
+            query = ("SELECT r.* FROM generate_series(1,4100) i LEFT JOIN rhs r "
+                     "ON i=r.id ORDER BY i")
+            expected = [
+                (i, 0.0, False, "", Decimal("0.00"), b"\x00\xff", datetime(1970, 1, 1))
+                if i % 2 else (None,) * 7 for i in range(1, 4101)]
+            cursor.execute(query)
+            self.assertEqual(cursor.fetchall(), expected)
+            cursor.execute(query)
+            table = cursor.fetch_arrow_table()
+            table.validate(full=True)
+            self.assertTrue(all(field.nullable for field in table.schema))
+            self.assertEqual(list(zip(*(c.to_pylist() for c in table.columns))), expected)
+
+    def test_time_keeps_milliseconds(self):
+        from datetime import time
+
+        with self.conn.cursor() as cursor:
+            cursor.execute("SELECT time '12:34:56.789123'")
+            self.assertEqual(cursor.fetchall(), [(time(12, 34, 56, 789000),)])
+
+    def test_large_binary_after_small_values(self):
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT i, CASE WHEN i > 1024 THEN decode(repeat('61', 65536), 'hex') END "
+                "FROM generate_series(1, 1200) i ORDER BY i")
+            sizes = []
+            ids = []
+            for batch in cursor.fetch_arrow_batches():
+                batch.validate(full=True)
+                ids.extend(batch.column(0).to_pylist())
+                sizes.append(batch.num_rows)
+                if batch.num_rows and batch.column(0)[0].as_py() > 1024:
+                    self.assertEqual(batch.column(1)[0].as_py(), b"a" * 65536)
+        self.assertEqual(ids, list(range(1, 1201)))
+        self.assertGreaterEqual(len(sizes), 3)
+        self.assertLessEqual(sizes[1], 128)
