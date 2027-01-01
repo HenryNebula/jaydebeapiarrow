@@ -3,7 +3,10 @@
 # __init__.py; re-exported there so `import jaydebeapiarrow` keeps working.
 
 import datetime
+import operator
+from contextlib import closing, suppress
 from decimal import Decimal
+from numbers import Integral
 
 import jaydebeapiarrow._bridge as _bridge
 from jaydebeapiarrow._dbapi import (
@@ -13,11 +16,13 @@ from jaydebeapiarrow._dbapi import (
     ProgrammingError,
 )
 from jaydebeapiarrow.lib.arrow_utils import (
-    _import_batch_via_cdata,
+    _batch_rows,
+    _next_record_batch,
+    _to_decimal,
     add_pyarrow_batches_to_statement,
+    append_batch_rows,
     convert_jdbc_rs_to_arrow_iterator,
     create_pyarrow_batches_from_list,
-    fetch_next_batch,
 )
 
 
@@ -33,28 +38,13 @@ def _decimal_field_metadata(jdbc_type_name, precision, scale):
     }
 
 
-def _to_decimal(value):
-    """Convert a string-fallback DECIMAL/NUMERIC cell to Decimal.
-
-    The string-transfer policy (#121) assumes such columns carry numeric
-    text, but drivers can report non-numeric text as NUMERIC — most notably
-    SQLite, where columns declared with an unrecognized type name (e.g.
-    ``JSON``) are NUMERIC to JDBC while holding arbitrary text (#150).
-    Return the raw string when it does not parse instead of raising
-    decimal.InvalidOperation mid-fetch.
-    """
-    try:
-        return Decimal(value)
-    except (ArithmeticError, ValueError, TypeError):
-        return value
-
-
 def _is_decimal_array_type_name(type_name):
     """True for JDBC ARRAY type names whose elements are DECIMAL/NUMERIC.
     Mirrors ExplicitTypeMapper.inferElementJdbcType's decimal branch, which
     routes these to VARCHAR elements (element precision is unknowable)."""
     upper = type_name.upper().strip()
     return ("DECIMAL ARRAY" in upper or "NUMERIC ARRAY" in upper
+            or upper.startswith("ARRAY(DECIMAL(")
             or upper in ("DECIMAL[]", "NUMERIC[]", "_NUMERIC", "_DECIMAL"))
 
 
@@ -81,9 +71,13 @@ def _decimal_fallback_indexes(schema, decimal_meta):
     return fallback
 
 
-def _infer_decimal_widths(strings):
-    """Scan decimal strings and return (max_total_digits, max_scale) — the
-    smallest decimal shape that holds every value."""
+def _infer_decimal_widths(strings, *, common_scale=False):
+    """Return the largest individual precision and scale.
+
+    Arrow stores a whole column at a single scale. In that case reserve
+    space for both the widest integer and the widest fraction, even if
+    they occur on different rows.
+    """
     max_digits = 0
     max_scale = 0
     for value in strings:
@@ -91,19 +85,40 @@ def _infer_decimal_widths(strings):
             continue
         if "E" in value or "e" in value:
             # BigDecimal.toString() uses scientific notation, e.g. "1E-7"
-            t = Decimal(value).as_tuple()
+            # A driver may also label arbitrary text as NUMERIC. Avoid
+            # interpreting the "e" in a JSON property as an exponent.
+            try:
+                number = Decimal(value)
+            except (ArithmeticError, ValueError):
+                return None, None
+            if not number.is_finite():
+                return None, None
+            t = number.as_tuple()
             # A positive exponent pads the integer part ("1E+7" = 8 digits).
             digits = len(t.digits) + max(0, t.exponent)
             scale = max(0, -t.exponent)
         else:
             int_part, _, frac = value.partition(".")
-            digits = len(int_part.lstrip("-")) + len(frac)
+            digits = len(int_part.lstrip("+-0" if common_scale else "-")) + len(frac)
             scale = len(frac)
+        if common_scale:
+            digits = max(0, digits - scale)
         if digits > max_digits:
             max_digits = digits
         if scale > max_scale:
             max_scale = scale
-    return max_digits, max_scale
+    return (max_digits + max_scale if common_scale else max_digits), max_scale
+
+
+def _checked_size(name, value, minimum):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must be an integer or None")
+    value = int(value)
+    if not minimum <= value <= 2**31 - 1:
+        raise ValueError(f"{name} must be between {minimum} and 2147483647")
+    return value
 
 
 class Cursor:
@@ -113,6 +128,11 @@ class Cursor:
     _description = None
     _iter = None
     _buffer = None
+    _row_batch = None
+    _exhausted_schema = None
+    _resume_plan = None
+    _open_streams = 0
+    _fetch_failed = False
     _decimal_cols = None
     _decimal_info = None
 
@@ -120,6 +140,8 @@ class Cursor:
         self._connection = connection
         self._buffer = []
         self._prep = None
+        self._jdbc_fetch_size = None
+        self._arrow_batch_bytes = None
         self.rowcount = -1
         self.lastrowid = None
         # Whether execute()/executemany() has ever run on this cursor;
@@ -131,6 +153,24 @@ class Cursor:
     @property
     def connection(self):
         return self._connection
+
+    @property
+    def jdbc_fetch_size(self):
+        """Row-count hint for subsequent execute() calls. None preserves driver settings."""
+        return self._jdbc_fetch_size
+
+    @jdbc_fetch_size.setter
+    def jdbc_fetch_size(self, value):
+        self._jdbc_fetch_size = _checked_size("jdbc_fetch_size", value, 0)
+
+    @property
+    def arrow_batch_bytes(self):
+        """Approximate bytes per Arrow batch, selected on the first fetch of each result."""
+        return self._arrow_batch_bytes
+
+    @arrow_batch_bytes.setter
+    def arrow_batch_bytes(self, value):
+        self._arrow_batch_bytes = _checked_size("arrow_batch_bytes", value, 1)
 
     @property
     def description(self):
@@ -163,29 +203,46 @@ class Cursor:
 #   optional callproc(self, procname, *parameters) unsupported
 
     def close(self):
-        self._close_last()
-        self._connection = None
+        try:
+            self._close_last()
+        finally:
+            self._connection = None
 
-    def _close_last(self):
-        """Close the resultset and reset collected meta data.
-        """
-        if self._iter:
+    def _close_iter(self):
+        it, self._iter = self._iter, None
+        self._open_streams = 0
+        if it is not None:
             try:
-                self._iter.close()
+                it.close()
             except Exception:
                 pass
-        self._iter = None
+
+    def _close_last(self):
+        """Close the result set and reset collected metadata."""
+        self._close_iter()
         self._buffer = []
-        if self._rs:
-            self._rs.close()
-        self._rs = None
-        if self._prep:
-            self._prep.close()
-        self._prep = None
+        self._row_batch = None
+        self._exhausted_schema = None
+        self._resume_plan = None
+        self._fetch_failed = False
+        result, self._rs = self._rs, None
+        statement, self._prep = self._prep, None
         self._meta = None
         self._description = None
         self._decimal_cols = None
         self._decimal_info = None
+        # A streaming driver can fail while draining unread rows. Drop
+        # references first and still close the statement on that error.
+        try:
+            if result is not None:
+                result.close()
+        except BaseException:
+            if statement is not None:
+                with suppress(Exception):
+                    statement.close()
+            raise
+        if statement is not None:
+            statement.close()
 
     def _stringify_params(self, params, is_batch):
         if not params:
@@ -315,9 +372,14 @@ class Cursor:
                 else:
                     statement.setObject(i + 1, _to_java(p))
 
-    def execute(self, operation, parameters=None):
+    def _verify_open(self):
+        if self._connection is None:
+            raise ProgrammingError("Cursor is closed")
         if self._connection._closed:
-            raise Error()
+            raise Error("Connection is closed")
+
+    def execute(self, operation, parameters=None):
+        self._verify_open()
         if not parameters:
             parameters = ()
         self._close_last()
@@ -332,6 +394,10 @@ class Cursor:
                 _bridge._handle_sql_exception()
         self._set_stmt_parms(self._prep, parameters, is_batch=False)
         try:
+            # Some drivers buffer rows during execution. Apply an explicit
+            # request here, outside the prepareStatement fallback above.
+            if self._jdbc_fetch_size is not None:
+                self._prep.setFetchSize(self._jdbc_fetch_size)
             is_rs = self._prep.execute()
         except Exception:
             _bridge._handle_sql_exception()
@@ -352,6 +418,7 @@ class Cursor:
 
 
     def executemany(self, operation, seq_of_parameters):
+        self._verify_open()
         self._close_last()
         self.lastrowid = None
         self._executed = True
@@ -376,19 +443,28 @@ class Cursor:
             self.rowcount = sum(update_counts)
         self._close_last()
 
-    def _get_iter(self):
-        if self._iter:
+    def _get_iter(self, *, bulk=False):
+        if self._iter is not None:
+            if bulk and self.arraysize == 1:
+                self._iter.enableBulk()
             return self._iter
         if not self._rs:
             raise Error()
-        # Use a reasonable batch size.
-        # For small reads (fetchone), this might be overhead, but it's safe.
-        # For large reads (fetchall), this is efficient.
-        # Using arraysize or a default.
-        batch_size = max(self.arraysize, 1024)
+        # Zero selects a small first batch followed by size-aware bulk
+        # reads. Preserve the existing fixed window for incremental reads
+        # and explicit arraysize settings.
         try:
-            self._iter = convert_jdbc_rs_to_arrow_iterator(
-                self._rs, batch_size=batch_size)
+            adaptive = self.arraysize == 1 and (bulk or self._arrow_batch_bytes is not None)
+            batch_size = 0 if adaptive else max(self.arraysize, 1024)
+            if self._resume_plan is None:
+                self._iter = convert_jdbc_rs_to_arrow_iterator(
+                    self._rs, batch_size=batch_size, batch_bytes=self._arrow_batch_bytes or 0)
+            else:
+                plan, schema = self._resume_plan
+                self._iter = plan.open(self._rs, batch_size)
+                self._iter._arrow_schema = schema
+                self._iter._has_next = True
+                self._resume_plan = None
         except Exception:
             # Iterator creation inspects ResultSetMetaData and can reject
             # unsupported types (e.g. STRUCT columns raise a descriptive
@@ -409,109 +485,107 @@ class Cursor:
         for the result set's DECIMAL/NUMERIC columns, plus DECIMAL ARRAY
         columns (whose elements transfer as strings; precision/scale are
         unknowable for array elements, so 0/0 is reported)."""
-        if self._decimal_info is None:
-            rows = []
-            if self._meta is not None:
-                import jpype
-                types = jpype.java.sql.Types
-                decimal_consts = (int(types.DECIMAL), int(types.NUMERIC))
-                array_const = int(types.ARRAY)
-                m = self._meta
-                for col in range(1, m.getColumnCount() + 1):
-                    jdbc_type = int(m.getColumnType(col))
-                    type_name = str(m.getColumnTypeName(col))
-                    if jdbc_type in decimal_consts:
-                        rows.append((col - 1,
-                                     type_name,
-                                     int(m.getPrecision(col)),
-                                     int(m.getScale(col))))
-                    elif (jdbc_type == array_const
-                            and _is_decimal_array_type_name(type_name)):
-                        rows.append((col - 1, type_name, 0, 0))
-            self._decimal_info = tuple(rows)
+        if self._decimal_info is not None:
+            return self._decimal_info
+        if self._meta is None:
+            return ()
+
+        # Java has already classified the result. Restrict JPype metadata
+        # calls to columns that might require decimal restoration.
+        m = self._meta
+        candidates = (self._iter.getDecimalCandidates() if self._iter is not None
+                      else range(1, m.getColumnCount() + 1))
+        rows = []
+        if len(candidates):
+            import jpype
+            types = jpype.java.sql.Types
+            decimal_types = (int(types.DECIMAL), int(types.NUMERIC))
+            for col in candidates:
+                jdbc_type = int(m.getColumnType(col))
+                type_name = str(m.getColumnTypeName(col))
+                if jdbc_type in decimal_types:
+                    rows.append((col - 1, type_name,
+                                 int(m.getPrecision(col)), int(m.getScale(col))))
+                elif jdbc_type == types.ARRAY and _is_decimal_array_type_name(type_name):
+                    rows.append((col - 1, type_name, 0, 0))
+        self._decimal_info = tuple(rows)
         return self._decimal_info
 
-    def _restore_decimal_columns(self, rows, schema=None):
-        """Rebuild Decimals for DECIMAL/NUMERIC columns that arrived as
-        UTF-8 strings (beyond decimal256 capacity, or unbounded precision),
-        including elements of DECIMAL ARRAY columns (#121)."""
-        if self._decimal_cols is None and schema is not None:
-            # Detect once from the batch schema — the ground truth of what
-            # the Java type mapping produced — instead of sniffing values,
-            # so nullable decimal128 columns are never falsely flagged.
+    def _decimal_indexes(self, schema):
+        """Inspect JDBC metadata on the caller thread, once per result set."""
+        if self._decimal_cols is None:
             self._decimal_cols = tuple(_decimal_fallback_indexes(
                 schema, self._jdbc_decimal_info()))
-        if not self._decimal_cols or not rows:
-            return rows
-        cols = [i for i in self._decimal_cols if i < len(rows[0])]
-        out = []
-        for row in rows:
-            row = list(row)
-            for i in cols:
-                v = row[i]
-                if isinstance(v, str):
-                    row[i] = _to_decimal(v)
-                elif isinstance(v, list):
-                    row[i] = [_to_decimal(e) if isinstance(e, str) else e
-                              for e in v]
-            out.append(tuple(row))
-        return out
+        return self._decimal_cols
 
     def _verify_fetchable(self, method_name):
         """PEP 249: fetch methods raise an Error when no execute() has been
         made on the cursor.  A statement that was executed but produced no
         result set (DDL/DML, executemany) keeps the established lenient
         None/[] behavior — see the fetch_after_ddl tests in test_hsqldb."""
+        self._verify_open()
+        if self._fetch_failed:
+            raise ProgrammingError(
+                "A previous fetch failed. Call execute() again before fetching more rows.")
         if not self._rs and not self._executed:
             raise ProgrammingError(
                 f'{method_name}() called before execute()')
 
+    def _refill(self, requested=1):
+        if self._exhausted_schema is not None:
+            return False
+        it = self._get_iter()
+        try:
+            if it._has_next:
+                # Explicit arraysize sets a row ceiling. Bound huge Python
+                # integers before conversion to a Java int on the default path.
+                limit = min(requested, 2**31 - 1) if self.arraysize == 1 else None
+                batch = _next_record_batch(it, limit)
+                if batch.num_rows:
+                    self._buffer = _batch_rows(batch, self._decimal_indexes(batch.schema))
+                    # Pop from the end so reading a row never shifts the remainder.
+                    self._buffer.reverse()
+                    # Keep the original columns if the caller switches to Arrow.
+                    self._row_batch = batch
+                    return True
+        except BaseException:
+            self._fetch_failed = True
+            self._close_iter()
+            raise
+        self._exhausted_schema = it._arrow_schema
+        self._close_iter()
+        return False
+
     def fetchone(self):
         self._verify_fetchable('fetchone')
-        if not self._rs:
+        if not self._rs or (not self._buffer and not self._refill()):
             return None
-
-        if self._buffer:
-            return self._buffer.pop(0)
-
-        it = self._get_iter()
-        rows, schema = fetch_next_batch(it)
-        rows = self._restore_decimal_columns(rows, schema)
-        if rows:
-            self._buffer.extend(rows)
-            return self._buffer.pop(0)
-
-        # Iterator exhausted and closed by fetch_next_batch
-        self._iter = None
-        return None
+        row = self._buffer.pop()
+        if not self._buffer:
+            self._row_batch = None
+        return row
 
     def fetchmany(self, size=None):
         self._verify_fetchable('fetchmany')
         if not self._rs:
             return []
 
-        if size is None:
-            size = self.arraysize
+        size = operator.index(self.arraysize if size is None else size)
 
         assert size > 0, f"Fetchmany expects positive size other than size={size}."
 
         result = []
         while len(result) < size:
-            if self._buffer:
-                needed = size - len(result)
-                take = self._buffer[:needed]
-                self._buffer = self._buffer[needed:]
-                result.extend(take)
+            needed = size - len(result)
+            if not self._buffer and not self._refill(needed):
+                break
+            if needed >= len(self._buffer):
+                result.extend(reversed(self._buffer))
+                self._buffer.clear()
+                self._row_batch = None
             else:
-                it = self._get_iter()
-                rows, schema = fetch_next_batch(it)
-                rows = self._restore_decimal_columns(rows, schema)
-                if not rows:
-                    # Iterator exhausted and closed by fetch_next_batch
-                    self._iter = None
-                    break
-                self._buffer.extend(rows)
-
+                result.extend(self._buffer[:-needed - 1:-1])
+                del self._buffer[-needed:]
         return result
 
     def fetchall(self):
@@ -519,25 +593,78 @@ class Cursor:
         if not self._rs:
             return []
 
-        result = []
-        if self._buffer:
-            result.extend(self._buffer)
-            self._buffer = []
-
-        it = self._get_iter()
-
-        # We can implement a more efficient fetchall if we want to avoid python loops for buffering,
-        # but reusing fetch_next_batch is simpler.
-        while True:
-            rows, schema = fetch_next_batch(it)
-            rows = self._restore_decimal_columns(rows, schema)
-            if not rows:
-                break
-            result.extend(rows)
-
-        # Iterator exhausted and closed by fetch_next_batch
-        self._iter = None
+        result, self._buffer = self._buffer, []
+        self._row_batch = None
+        result.reverse()
+        try:
+            with closing(self._record_batches()) as batches:
+                append_batch_rows(
+                    batches, result, self._decimal_indexes, lambda: self._iter._has_next)
+        except BaseException:
+            # A failed conversion can race the next JDBC read. The cursor
+            # cannot rewind a forward-only ResultSet to recover those rows.
+            self._fetch_failed = True
+            raise
         return result
+
+    def _take_buffered_batch(self):
+        start = self._row_batch.num_rows - len(self._buffer)
+        batch = self._row_batch.slice(start)
+        self._buffer.clear()
+        self._row_batch = None
+        return batch
+
+    def _record_batches(self, *, streaming=False, compact=False):
+        emit_empty = streaming
+        if self._exhausted_schema is not None and self._buffer:
+            # A row fetch ran while the stream was suspended on a yield.
+            yield self._take_buffered_batch()
+            return
+        if self._exhausted_schema is None:
+            it = self._get_iter(bulk=True)
+            if streaming:
+                self._open_streams += 1
+            close_on_exit = True
+            try:
+                while self._iter is it:
+                    if self._buffer:
+                        emit_empty = False
+                        yield self._take_buffered_batch()
+                    elif it._has_next:
+                        emit_empty = False
+                        yield _next_record_batch(it, compact=compact)
+                    else:
+                        self._exhausted_schema = it._arrow_schema
+                        break
+            except GeneratorExit:
+                if streaming and self._iter is it:
+                    self._open_streams -= 1
+                    if self._open_streams:
+                        # All streams on this statement share one position.
+                        # A sibling can still be suspended on this iterator.
+                        close_on_exit = False
+                    elif it._has_next:
+                        # Preserve the schema for a later fetch. Reclassifying
+                        # on a NULL row can change it on dynamic drivers.
+                        self._resume_plan = it.getReadPlan(), it._arrow_schema
+                    else:
+                        self._exhausted_schema = it._arrow_schema
+                raise
+            except BaseException:
+                self._fetch_failed = True
+                raise
+            finally:
+                # A suspended generator can outlive the original statement.
+                if close_on_exit and self._iter is it:
+                    self._close_iter()
+        # Some forward-only drivers reject next() after the end of the
+        # result. Keep the schema for a subsequent typed empty Arrow read.
+        if emit_empty and self._exhausted_schema is not None:
+            import pyarrow as pa
+
+            schema = self._exhausted_schema
+            yield pa.RecordBatch.from_arrays(
+                [pa.array([], type=field.type) for field in schema], schema=schema)
 
     # optional nextset() unsupported
 
@@ -566,8 +693,7 @@ class Cursor:
             Generator[pyarrow.RecordBatch]: Arrow RecordBatches from the query result
 
         Note:
-            This is significantly faster (3-4x) than fetchall() for Arrow-native workflows
-            because it avoids converting to Python tuples.
+            This avoids converting each cell to a Python object for Arrow-native workflows.
 
             Batches are imported zero-copy through the Arrow C Data
             Interface, so every Arrow type the JVM produces is supported,
@@ -578,44 +704,42 @@ class Cursor:
             jdbc_type/jdbc_precision/jdbc_scale field metadata, so consumers
             can recover the intended type and cast deliberately.
         """
-        if not self._rs:
+        return self._arrow_batches(self._rs)
+
+    def _arrow_batches(self, result, *, compact=False):
+        # Bind even an unstarted stream to the statement that created it.
+        if result is None:
             raise Error("No result set")
+        if self._rs is not result:
+            return
+        self._verify_fetchable("fetch_arrow_batches")
 
         import pyarrow as pa
-        it = self._get_iter()
+        schema = fallback = None
 
-        try:
-            while it.hasNext():
-                root = it.next()
-                try:
-                    # Zero-copy C Data Interface import. Unlike the
-                    # pa.jvm bridge (primitive vectors only), this
-                    # supports every Arrow type the Java side produces —
-                    # including ARRAY (ListVector) and decimal256 columns
-                    # (issue #125).
-                    batch = _import_batch_via_cdata(root)
-                    fallback = _decimal_fallback_indexes(
-                        batch.schema, self._jdbc_decimal_info())
-                    if fallback:
-                        fields = []
-                        for i, field in enumerate(batch.schema):
-                            if i in fallback:
-                                jdbc_type, precision, scale = fallback[i]
-                                field = field.with_metadata(_decimal_field_metadata(
-                                    jdbc_type, precision, scale))
-                            fields.append(field)
-                        batch = pa.RecordBatch.from_arrays(
-                            batch.columns, schema=pa.schema(fields))
-                    yield batch
-                finally:
-                    root.clear()
-        finally:
-            # Close iterator to release Arrow allocator and JDBC resources
-            self._iter = None
+        def with_metadata(batch):
+            nonlocal schema, fallback
             try:
-                it.close()
-            except Exception:
-                pass
+                if schema is None:
+                    schema = batch.schema
+                    fallback = _decimal_fallback_indexes(schema, self._jdbc_decimal_info())
+                    for index, info in fallback.items():
+                        field = schema.field(index).with_metadata(_decimal_field_metadata(*info))
+                        schema = schema.set(index, field)
+                if fallback:
+                    return pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+                return batch
+            except BaseException:
+                # The JDBC position advanced before metadata was applied.
+                # Invalidate sibling streams too. Closing the generator alone
+                # would treat this as cancellation and skip the failed rows.
+                self._fetch_failed = True
+                self._close_iter()
+                raise
+
+        with closing(self._record_batches(streaming=True, compact=compact)) as batches:
+            # Neither generator should retain the last batch while suspended.
+            yield from map(with_metadata, batches)
 
     def fetch_arrow_table(self):
         """
@@ -631,7 +755,7 @@ class Cursor:
             pyarrow.Table: Complete result set as an Arrow Table
         """
         import pyarrow as pa
-        batches = list(self.fetch_arrow_batches())
+        batches = list(self._arrow_batches(self._rs, compact=True))
         if not batches:
             # Return empty table with inferred schema
             return pa.Table.from_arrays([])
@@ -652,8 +776,8 @@ class Cursor:
             else:
                 elements = (value for chunk in column.chunks
                             for value in chunk.to_pylist())
-            max_digits, max_scale = _infer_decimal_widths(elements)
-            if max_digits > 76:
+            max_digits, max_scale = _infer_decimal_widths(elements, common_scale=True)
+            if max_digits is None or max_digits > 76 or max_scale > 76:
                 continue
             if pa.types.is_list(old_field.type):
                 target = pa.list_(pa.decimal256(max(max_digits, 1), max_scale))
@@ -726,4 +850,3 @@ class Cursor:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
-

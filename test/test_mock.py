@@ -124,6 +124,44 @@ class MockTest(unittest.TestCase):
                     result = cursor.fetchone()
                 self.assertIsInstance(result[0], expected_type)
 
+    def test_vendor_timestamp_zones(self):
+        import contextlib
+
+        import pyarrow as pa
+
+        for suffix, zone in [("WITHOUT TIME ZONE", None), ("WITH TIME ZONE", "UTC"),
+                             ("WITH LOCAL TIME ZONE", "UTC"), ("", None)]:
+            with self.subTest(suffix=suffix):
+                self.conn.jconn.mockTypeWithCode(-101, f"TIMESTAMP(6) {suffix}", None)
+                with self.conn.cursor() as cursor:
+                    cursor.execute("dummy stmt")
+                    with contextlib.closing(cursor.fetch_arrow_batches()) as batches:
+                        self.assertEqual(next(batches).schema.types, [pa.timestamp("us", tz=zone)])
+
+    def test_vendor_metadata_across_batch_boundaries(self):
+        """Keep vendor-specific fallbacks and exact types on bulk conversion."""
+        import jpype
+
+        types = jpype.java.sql.Types
+        cases = [
+            (-103, "INTERVALYM", "+01-00", "+01-00"),
+            (-155, "datetimeoffset", "2024-01-15 10:30:00 +02:00",
+             "2024-01-15 10:30:00 +02:00"),
+            (-13, None, "some/dir/file", "some/dir/file"),
+            (types.NUMERIC, "NUMBER", "9007199254740993.010", Decimal("9007199254740993.010")),
+            (types.OTHER, "JSON", '{"x":1}', '{"x":1}'),
+            # A non-PostgreSQL BIT column with name "bit" stays boolean.
+            (types.BIT, "bit", "0", False),
+        ]
+        for code, name, raw, expected in cases:
+            with self.subTest(code=code):
+                self.conn.jconn.mockTypeWithCode(code, name, raw)
+                with self.conn.cursor() as cursor:
+                    cursor.execute("dummy stmt")
+                    rows = cursor.fetchmany(1100)
+                self.assertEqual(rows, [(expected,)] * 1100)
+                self.assertIs(type(rows[-1][0]), type(expected))
+
     # Structured JDBC types: no flat representation; must fail fast with the
     # column and type named (#153), not with Arrow's generic errors.
     _STRUCTURED_TYPES = ('STRUCT', 'JAVA_OBJECT', 'DISTINCT', 'REF', 'REF_CURSOR')
@@ -398,6 +436,17 @@ class MockTest(unittest.TestCase):
         self.assertEqual(field.metadata.get(b"jdbc_precision"), b"1000")
         self.assertEqual(table.column(0).to_pylist()[0], Decimal("123.4567"))
 
+    def test_common_scale_reserves_integer_and_fraction(self):
+        from jaydebeapiarrow import _infer_decimal_widths
+
+        cases = [
+            (["12345", None, "0.123"], (8, 3)),
+            (["1E+7", "-123.45", "1E-7"], (15, 7)),
+            (["-0." + "9" * 76, None], (76, 76)),
+        ]
+        for values, expected in cases:
+            self.assertEqual(_infer_decimal_widths(values, common_scale=True), expected)
+
     def test_fetch_arrow_table_keeps_utf8_beyond_decimal256(self):
         """Values exceeding decimal256 stay utf8 in the table (with jdbc
         metadata) — no Arrow decimal type can represent them."""
@@ -441,6 +490,16 @@ class MockTest(unittest.TestCase):
             cursor.execute("dummy stmt")
             result = cursor.fetchone()
         self.assertEqual(result[0], Decimal("42"))
+
+    def test_unusual_numeric_scales_preserve_values(self):
+        import jpype
+
+        decimal = jpype.JClass("java.math.BigDecimal")
+        for text, precision, scale in [("0.01234", 4, 5), ("123400", 4, -2)]:
+            with self.subTest(scale=scale), self.conn.cursor() as cursor:
+                self.conn.jconn.mockSingleRowDecimalResult(decimal(text), precision, scale)
+                cursor.execute("dummy stmt")
+                self.assertEqual(cursor.fetchall(), [(Decimal(text),)])
 
     def test_numeric_type_mapping(self):
         """Types.NUMERIC should follow the same DECIMAL code path in
@@ -1424,6 +1483,38 @@ class MockTest(unittest.TestCase):
             self.assertIsNone(cursor._iter)
             self.assertEqual(cursor._buffer, [])
 
+    def test_close_error_detaches_result_and_statement(self):
+        from unittest.mock import Mock
+
+        for fail_statement in (False, True):
+            with self.subTest(fail_statement=fail_statement):
+                cursor = self.conn.cursor()
+                cursor._rs = result = Mock()
+                cursor._prep = statement = Mock()
+                cursor._meta = Mock()
+                cursor._iter = reader = Mock()
+                cursor._executed = True
+                result.close.side_effect = RuntimeError("cannot drain")
+                if fail_statement:
+                    statement.close.side_effect = RuntimeError("cannot close")
+                with self.assertRaisesRegex(RuntimeError, "cannot drain"):
+                    cursor.close()
+                self.assertIsNone(cursor._rs)
+                self.assertIsNone(cursor._prep)
+                self.assertIsNone(cursor._meta)
+                self.assertIsNone(cursor._iter)
+                self.assertIsNone(cursor.connection)
+                cursor.close()
+                reader.close.assert_called_once_with()
+                result.close.assert_called_once_with()
+                statement.close.assert_called_once_with()
+                with self.assertRaises(jaydebeapiarrow.ProgrammingError):
+                    cursor.execute("SELECT 1")
+                with self.assertRaises(jaydebeapiarrow.ProgrammingError):
+                    cursor.executemany("SELECT ?", [(1,)])
+                with self.assertRaises(jaydebeapiarrow.ProgrammingError):
+                    cursor.fetchone()
+
     def test_close_last_idempotent(self):
         """Calling _close_last multiple times should not raise."""
         self.conn.jconn.mockType("INTEGER")
@@ -1447,6 +1538,12 @@ class MockTest(unittest.TestCase):
         original = getattr(jpype, 'isJVMStarted', None)
         try:
             delattr(jpype, 'isJVMStarted')
+            from concurrent.futures import ThreadPoolExecutor
+
+            from jaydebeapiarrow import _bridge
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(_bridge._detach_on_thread_exit).result()
             result = jaydebeapiarrow._is_jvm_started()
             self.assertTrue(result,
                              "Fallback must return True when JVM is running")
@@ -1645,6 +1742,31 @@ class ParallelConnectTest(unittest.TestCase):
 
         self.assertEqual(errors, [], f"Thread errors: {errors}")
 
+    def test_connect_worker_detaches_when_pool_exits(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        import jpype
+
+        driver = "org.jaydebeapi.mockdriver.MockDriver"
+        url = "jdbc:jaydebeapi://worker"
+        with jaydebeapiarrow.connect(driver, url):
+            java_thread = jpype.java.lang.Thread
+            mx = jpype.java.lang.management.ManagementFactory.getThreadMXBean()
+
+        def open_in_worker():
+            with jaydebeapiarrow.connect(driver, url):
+                thread = java_thread.currentThread()
+                if not thread.isDaemon():
+                    # Avoid holding JVM shutdown open if the assertion fails.
+                    java_thread.detach()
+                    self.fail("The pool worker was attached as a JVM user thread")
+                return thread.getId()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker_id = pool.submit(open_in_worker).result()
+            self.assertIsNotNone(mx.getThreadInfo(worker_id))
+        self.assertIsNone(mx.getThreadInfo(worker_id))
+
     def test_jvm_startup_lock_exists(self):
         """The _jvm_startup_lock should be a threading.Lock."""
         self.assertTrue(hasattr(jaydebeapiarrow, '_jvm_startup_lock'))
@@ -1653,6 +1775,14 @@ class ParallelConnectTest(unittest.TestCase):
 
 
 class ConnectValidationTest(unittest.TestCase):
+
+    def test_incompatible_extension_fails_before_first_fetch(self):
+        from unittest.mock import patch
+
+        with patch("jpype.JClass", return_value=object()), self.assertRaisesRegex(
+            jaydebeapiarrow.InterfaceError, "restart the JVM"
+        ):
+            jaydebeapiarrow._resolve_jdbc_utils()
     """Tests for connect() argument validation (issue #95)."""
 
     def test_url_must_be_string_not_list(self):

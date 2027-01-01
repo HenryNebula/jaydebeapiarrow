@@ -379,7 +379,7 @@ def _resolve_jdbc_utils():
 
     loader = None
     try:
-        jpype.JClass("org.jaydebeapiarrow.extension.JDBCUtils")
+        utils = jpype.JClass("org.jaydebeapiarrow.extension.JDBCUtils")
     except TypeError:
         with _jdbc_utils_lock:
             if _jdbc_utils_dynamic_class is None:
@@ -394,7 +394,14 @@ def _resolve_jdbc_utils():
                 _jdbc_utils_dynamic_loader = loader
             else:
                 loader = _jdbc_utils_dynamic_loader
-            _bridge._jdbc_utils_class = _jdbc_utils_dynamic_class
+            utils = _jdbc_utils_dynamic_class
+
+    if getattr(utils, "READER_API_VERSION", None) != 5:
+        raise InterfaceError(
+            "The loaded arrow-jdbc-extension JAR is incompatible with this Python package. "
+            "Use the bundled JAR, remove stale classpath entries and restart the JVM. "
+            "For a source checkout, run bash test/build.sh before restarting.")
+    _bridge._jdbc_utils_class = utils
 
     # Arrow's MemoryUtil cannot reflect on java.nio.Buffer.address unless
     # java.base was opened at JVM start; that permission cannot be granted
@@ -617,9 +624,17 @@ def _jdbc_connect_jpype(jclassname, url, driver_args, jars, libs, jvm_args=None,
             waited += 0.05
             if waited > 120:
                 raise RuntimeError("Timed out waiting for JVM to start")
-    if not jpype.java.lang.Thread.isAttached():
-        jpype.java.lang.Thread.attach()
-        jpype.java.lang.Thread.currentThread().setContextClassLoader(jpype.java.lang.ClassLoader.getSystemClassLoader())
+    java_thread = jpype.java.lang.Thread
+    if not java_thread.isAttached():
+        # JPype normally attaches Python workers as daemons. User threads
+        # keep JVM shutdown waiting after a Python pool has exited.
+        java_thread.attachAsDaemon()
+        _bridge._detach_on_thread_exit()
+        java_thread.currentThread().setContextClassLoader(
+            jpype.java.lang.ClassLoader.getSystemClassLoader())
+    elif should_start and threading.current_thread() is not threading.main_thread():
+        # The worker that starts the JVM is already attached.
+        _bridge._detach_on_thread_exit()
     try:
         import pyarrow.jvm  # noqa: F401 -- probe: verifies the JVM bridge is usable
     except ImportError as e:

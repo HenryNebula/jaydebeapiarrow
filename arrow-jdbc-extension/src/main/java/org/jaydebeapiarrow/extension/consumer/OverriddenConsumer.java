@@ -18,8 +18,7 @@
 package org.jaydebeapiarrow.extension.consumer;
 
 import java.math.RoundingMode;
-import java.util.Calendar;
-import java.util.TimeZone;
+import java.sql.ResultSetMetaData;
 import java.sql.Types;
 
 import org.apache.arrow.adapter.jdbc.JdbcFieldInfo;
@@ -28,18 +27,32 @@ import org.apache.arrow.adapter.jdbc.JdbcToArrowUtils;
 import org.apache.arrow.adapter.jdbc.consumer.JdbcConsumer;
 
 import org.apache.arrow.vector.*;
+import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.types.pojo.ArrowType;
-import org.apache.arrow.vector.types.pojo.ArrowType.Timestamp;
 import org.apache.arrow.vector.types.TimeUnit;
 
 public class OverriddenConsumer {
 
-    private static final Calendar UTC_CALENDAR = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+    /** Preserve unsigned widths even though JDBC uses signed type codes. */
+    public static final class UnsignedInteger extends JdbcFieldInfo {
+        private final ArrowType.Int type;
 
-    public OverriddenConsumer() {
+        public UnsignedInteger(int jdbcType) {
+            super(jdbcType, ResultSetMetaData.columnNullable, 0, 0);
+            int width;
+            switch (jdbcType) {
+                case Types.TINYINT: width = 8; break;
+                case Types.SMALLINT: width = 16; break;
+                case Types.INTEGER: width = 32; break;
+                case Types.BIGINT: width = 64; break;
+                default: throw new IllegalArgumentException("Expected an integer type");
+            }
+            type = new ArrowType.Int(width, false);
+        }
     }
 
     public ArrowType getJdbcToArrowTypeConverter(final JdbcFieldInfo fieldInfo) {
+        if (fieldInfo instanceof UnsignedInteger) return ((UnsignedInteger) fieldInfo).type;
         switch (fieldInfo.getJdbcType()) {
             case Types.TIMESTAMP_WITH_TIMEZONE:
                 return new ArrowType.Timestamp(TimeUnit.MICROSECOND, "UTC");
@@ -56,20 +69,14 @@ public class OverriddenConsumer {
                 if (precision <= 0) {
                     return new ArrowType.Utf8();
                 }
-                if (scale < 0) scale = 0;
-                // Beyond decimal256's 76 digits, transfer as utf8; the
-                // Python side rebuilds exact Decimals from the strings.
-                if (precision > DecimalConsumer.DECIMAL256_MAX_PRECISION) {
+                // A negative SQL scale adds integer places. A scale above
+                // the precision adds leading fractional zeroes. Clamping
+                // either to the declared precision would round valid values.
+                long width = Math.max(precision - Math.min(0L, scale), scale);
+                if (width > DecimalConsumer.DECIMAL256_MAX_PRECISION) {
                     return new ArrowType.Utf8();
                 }
-                // Precision beyond decimal128's 38 digits maps to decimal256.
-                if (precision > 38) {
-                    return new ArrowType.Decimal(
-                            Math.min(precision, DecimalConsumer.DECIMAL256_MAX_PRECISION),
-                            Math.min(scale, precision),
-                            256);
-                }
-                return new ArrowType.Decimal(precision, Math.min(scale, precision), 128);
+                return new ArrowType.Decimal((int) width, Math.max(0, scale), width > 38 ? 256 : 128);
             default:
                 return JdbcToArrowUtils.getArrowTypeFromJdbcType(fieldInfo, null);
         }
@@ -77,8 +84,6 @@ public class OverriddenConsumer {
 
     public static JdbcConsumer getConsumer(ArrowType arrowType, int columnIndex, boolean nullable,
                                     FieldVector vector, JdbcToArrowConfig config) {
-
-        Calendar calendar = UTC_CALENDAR;
 
         switch (arrowType.getTypeID()) {
             /*
@@ -91,7 +96,8 @@ public class OverriddenConsumer {
              * implementations ensure consistent behavior across different JDBC drivers.
              */
             case Date:
-                return DateConsumer.createConsumer((DateDayVector) vector, columnIndex, nullable, calendar);
+                return DateConsumer.createConsumer((DateDayVector) vector, columnIndex, nullable,
+                        JdbcToArrowUtils.getUtcCalendar());
             case Time:
                 return TimeConsumer.createConsumer((TimeMilliVector) vector, columnIndex, nullable);
             case Timestamp:
@@ -99,8 +105,28 @@ public class OverriddenConsumer {
                     return TimestampConsumer.createConsumer((TimeStampMicroVector) vector, columnIndex, nullable);
                 }
                 else {
-                    return TimestampTZConsumer.createConsumer((TimeStampMicroTZVector) vector, columnIndex, nullable, calendar);
+                    return TimestampTZConsumer.createConsumer((TimeStampMicroTZVector) vector,
+                            columnIndex, nullable, JdbcToArrowUtils.getUtcCalendar());
                 }
+            case List:
+                // Arrow JDBC's default array reader expects millisecond timestamps.
+                // This mapper creates microsecond vectors for scalar and array fields.
+                ListVector list = (ListVector) vector;
+                FieldVector child = list.getDataVector();
+                if (child instanceof IntVector || child instanceof BigIntVector
+                        || child instanceof Float4Vector || child instanceof Float8Vector
+                        || child instanceof BitVector || child instanceof VarCharVector
+                        || child instanceof SmallIntVector || child instanceof TinyIntVector
+                        || child instanceof VarBinaryVector) {
+                    return new ScalarArrayConsumer(list, columnIndex);
+                }
+                ArrowType element = child.getField().getType();
+                // JDBC returns (index, value) pairs. Keep Arrow's scalar conversions
+                // and our microsecond timestamp reader, but also free the SQL array.
+                JdbcConsumer<?> elements = element instanceof ArrowType.Timestamp
+                        ? getConsumer(element, 2, true, child, config)
+                        : JdbcToArrowUtils.getConsumer(element, 2, child.getField().isNullable(), child, config);
+                return JdbcArrayConsumer.nested(list, columnIndex, elements);
             case Decimal:
                 ArrowType.Decimal decimalType = (ArrowType.Decimal) arrowType;
                 return DecimalConsumer.createConsumer(

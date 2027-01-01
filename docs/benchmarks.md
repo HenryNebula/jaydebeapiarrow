@@ -1,62 +1,96 @@
-# Benchmarks
+# JDBC read benchmarks
 
-## Overview
+The adaptive reader improved `fetchall()` throughput in **23 of 24** driver
+and query combinations. Across those 24 comparisons the median speedup was
+**2.62×** with the optional NumPy extra and **2.46×** without NumPy. Counting
+rows in streamed Arrow batches improved by a median **1.15×** with NumPy
+installed. This smaller gain makes sense because streaming skips Python tuple
+creation.
 
-JayDeBeApiArrow's Arrow fast path avoids the row-by-row JPype serialization overhead that plagues the original jaydebeapi. Instead, JDBC data is converted to Arrow record batches in-JVM and exported to Python via the Arrow **C Data Interface**, bypassing `pyarrow.jvm` entirely.
+These are local measurements of the adaptive reader during development,
+compared with the [previous Arrow reader at 9b3ed76](https://github.com/HenryNebula/jaydebeapiarrow/commit/9b3ed76663837367e3a843fc6686ea2e7c58da7a).
+The measurements predate two corrections for mixed-width SQLite integers
+and unsigned `fetchmany()` arguments. The figures below describe the measured
+workloads. Performance depends on the JDBC driver, server, data and network.
 
-## Methodology
+## PostgreSQL and psycopg2
 
-- **Database**: PostgreSQL (local, same machine)
-- **Default workload**: 5 million rows, 4 columns (INTEGER, VARCHAR, DOUBLE, TIMESTAMP)
-- **Baseline**: Original jaydebeapi (row-by-row JPype iteration)
-- **Reference**: psycopg2 native PostgreSQL driver
+Each client read the same five million rows into a Python list of tuples.
+Each row held an integer, a double, a 32-character string and a timestamp.
+With default connections, the adaptive reader with NumPy handled **1.03 million
+rows per second**. That is 4.29× the previous throughput and 1.43× the
+throughput of standalone psycopg2 on this workload.
 
-All measurements include connection setup and query execution. Each method was run multiple times; median times are reported.
+| Reader | Median time | Peak client RSS |
+| --- | ---: | ---: |
+| Previous Arrow reader | 20.866 s | 4.17 GiB |
+| Standalone psycopg2 | 6.951 s | 2.12 GiB |
+| Adaptive Arrow without NumPy | 5.876 s | 4.58 GiB |
+| Adaptive Arrow with NumPy | 4.861 s | 4.12 GiB |
 
-## Results
+Each reader ran in two fresh processes, in opposite order. Each process
+read 200,000 rows and then the full table once to warm up. The table reports
+the median of eight subsequent reads, four per process. Each read opened a
+new connection. Timing includes execution, retrieval and close, and excludes
+connection setup and cursor creation. Peak resident set size (RSS) includes
+both warmups and the full list, plus the JVM in JDBC processes.
 
-### 5M Rows, 4 Columns
+The JDBC client used almost twice as much memory as psycopg2 at default
+settings. In a separate experiment, a [dedicated pgjdbc transaction](usage.md#postgresql-bulk-read-settings)
+with binary transfer and a 32,768-row JDBC fetch hint took 3.056 s and peaked
+at 1.84 GiB with NumPy. An 8,192-row hint took 3.482 s and peaked at 1.87 GiB.
+Those runs used just the 200,000-row warmup. The library leaves pgjdbc
+connection properties and transaction boundaries under application control.
 
-| Method | Time | Throughput | vs jaydebeapi |
-|---|---|---|---|
-| jaydebeapi (baseline) | 180.1s | 28K rows/s | - |
-| Drop-in replacement | 26.5s | 189K rows/s | 6.8x |
-| Native Arrow API (C Data Interface) | 7.6s | 658K rows/s | **23.7x** |
-| Psycopg2 (native driver) | 7.2s | 694K rows/s | 25.0x |
+## Six JDBC drivers
 
-### Key Takeaways
+The table shows one million mixed rows with default connection settings.
+The two time columns measure `fetchall()`. The streaming column compares
+`fetch_arrow_batches()` on the same two builds. Ratios above 1× favor the
+adaptive reader.
 
-- **Native Arrow API is ~23.7x faster** than jaydebeapi for 5M rows using the C Data Interface
-- **Drop-in replacement** (using `fetchall()`) still gives a 6.8x speedup, because the Arrow conversion happens in-JVM before JPype transfers the data
-- **Arrow throughput is within 6% of a native C driver** - psycopg2 is only marginally faster despite being a C extension communicating directly to PostgreSQL
-- The **speedup increases with row count** - the fixed overhead of Arrow setup is amortized over larger datasets
+| Driver | Previous | Adaptive with NumPy | Tuple speedup | Streaming speedup |
+| --- | ---: | ---: | ---: | ---: |
+| HSQLDB | 2.091 s | 0.504 s | 4.14× | 1.15× |
+| SQLite | 2.869 s | 0.949 s | 3.02× | 1.12× |
+| PostgreSQL | 2.388 s | 0.663 s | 3.60× | 1.49× |
+| MySQL | 3.480 s | 1.464 s | 2.38× | 1.24× |
+| Apache Drill | 2.223 s | 0.506 s | 4.39× | 1.11× |
+| Trino | 2.198 s | 2.222 s | 0.99× | 0.96× |
 
-## How to Reproduce
+Each driver also returned 100,000 mixed, nullable and wide rows. Mixed
+rows contain an ID, a double, a 32-character string and an integer bucket.
+The nullable query sets every third double, fourth string and fifth bucket
+to NULL. The wide query repeats the four fields five times. MySQL generated
+rows during the query. The other engines scanned prepared tables. HSQLDB
+and SQLite ran in process.
 
-The benchmark suite is in the `benchmark/` directory:
+Both methods alternated on a single connection in each process. The second
+process reversed method and build order. Each measurement includes query
+execution and fetching. Columnar reads counted rows. A separate pass checked
+every field, Python type, ID and Arrow buffer after timing. Each speedup uses
+the ratio of the two median times for that workload. The summary gives
+each workload equal weight. Tuple gains held in both orders for 23 of 24
+cases, and streaming improved in 20 of 24 cases overall.
 
-```bash
-# Prepare test data (creates a PostgreSQL table with N rows)
-uv run python benchmark/prepare_data.py --rows 5000000
+**Memory varied by workload.** With NumPy, the median of the 24 peak RSS
+ratios was 4.7% higher than the previous reader. Six peaks were lower or
+equal and 16 were within 10% of the previous peak or lower. Trino with
+100,000 mixed rows had the largest increase at 27.8%. These peaks include
+setup, warmups and both APIs in the same process. Arrow buffers, Python
+values, driver buffering and JVM heap behavior all contribute. See
+[bulk reads](usage.md#bulk-reads-across-jdbc-drivers) for memory controls.
 
-# Run the comparison benchmark
-uv run python benchmark/compare_performance.py --rows 5000000
+## Reproducing the comparison
 
-# Analyze results
-uv run python benchmark/analyze_results.py
-```
+The [benchmark guide](https://github.com/HenryNebula/jaydebeapiarrow/blob/dev/benchmark/README.md)
+describes the fixtures, iteration counts and commands for `benchmark/reader.py`.
+Use separate processes for each checkout. Rebuild the extension JAR for each
+one so that Java and Python agree on the reader API.
 
-### Prerequisites
-
-- PostgreSQL instance with the `pgjdbc` driver
-- The `jaydebeapi` package installed (for baseline comparison)
-- `psycopg2` installed (for native driver reference)
-
-## Prior Art
-
-This approach was inspired by:
-
-- **[Uwe Korn - Fast JDBC access in Python using PyArrow.jvm](https://uwekorn.com/2019/11/17/fast-jdbc-access-in-python-using-pyarrow-jvm.html)** (2019) - Demonstrated 100x+ speedup using Arrow with Apache Drill
-- **[Razvi Noorul - Trino JDBC access in Python using PyArrow.jvm](https://medium.com/@noorulrazvi/trino-jdbc-access-in-python-using-pyarrow-jvm-d1b75fe039ee)** - Similar approach with Trino
-
-Both posts tested against distributed query engines (Drill, Trino) over network connections, which have much higher per-row JDBC overhead. PostgreSQL's JDBC driver is significantly faster at row retrieval, so the baseline is lower and the speedup multiplier is smaller (~24x vs 100x+). However, the absolute Arrow throughput is comparable across all three approaches.
+The test host ran Linux x86-64, CPython 3.14.2, JDK 21, JPype 1.7.0,
+PyArrow 24.0.0, NumPy 2.4.4 and psycopg2 2.9.12. The six-driver comparison
+used a 1,600 MiB JVM heap limit and four active processors. The five-million-row
+comparison used the JVM defaults. The database versions were PostgreSQL 16.16,
+MySQL 8.0.46, HSQLDB 2.7.2, SQLite JDBC 3.45.1.0, Drill 1.21.0 and Trino 461.
+Other supported drivers were outside the live performance comparison.

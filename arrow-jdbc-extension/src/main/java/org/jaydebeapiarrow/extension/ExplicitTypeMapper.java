@@ -7,58 +7,173 @@ import java.util.logging.Logger;
 
 import com.jakewharton.fliptables.FlipTable;
 import org.apache.arrow.adapter.jdbc.JdbcFieldInfo;
+import org.jaydebeapiarrow.extension.consumer.OverriddenConsumer;
 
 public class ExplicitTypeMapper {
 
     private static final Logger logger = Logger.getLogger(ExplicitTypeMapper.class.getName());
 
+    private static final Map<Integer, String> TYPE_NAMES = new HashMap<>();
+    static {
+        for (JDBCType type : JDBCType.values()) {
+            TYPE_NAMES.put(type.getVendorTypeNumber(), type.getName());
+        }
+    }
 
-    static Map<Integer, List<Integer>> parseMetaData(ResultSet resultSet) throws SQLException {
-        ResultSetMetaData metaData = resultSet.getMetaData();
-        List<String[]> tabularMetaData = new ArrayList<>();
-        Map<Integer, List<Integer>> parsedMetaData = new HashMap<>();
+    // Resolve type overrides, array elements and Python decimal candidates
+    // in one pass. Some drivers pay for every metadata lookup.
+    final Map<Integer, JdbcFieldInfo> columns = new HashMap<>();
+    final Map<Integer, JdbcFieldInfo> arrayElements = new HashMap<>();
+    final int[] decimalCandidates;
 
-        String[] headers = {
-                "columnName",
-                "columnTypeName",
-                "inferredColumnTypeName",
-                "columnNullable",
-        };
-
-        for (int columnIndex = 1; columnIndex <= metaData.getColumnCount(); columnIndex++) {
-            int columnType = metaData.getColumnType(columnIndex);
-            String columnName = metaData.getColumnName(columnIndex);
-            String columnTypeName = metaData.getColumnTypeName(columnIndex);
-            String inferredColumnTypeName;
-            try {
-                inferredColumnTypeName = JDBCType.valueOf(columnType).getName();
-            } catch (IllegalArgumentException e) {
-                inferredColumnTypeName = columnTypeName;
+    ExplicitTypeMapper(ResultSet result) throws SQLException {
+        ResultSetMetaData meta = result.getMetaData();
+        int width = meta.getColumnCount();
+        int[] candidates = new int[width];
+        int count = 0;
+        Boolean postgres = null;
+        boolean debug = logger.isLoggable(Level.FINE);
+        String[][] table = debug ? new String[width][] : null;
+        for (int index = 1; index <= width; index++) {
+            int type = meta.getColumnType(index);
+            String name = meta.getColumnTypeName(index);
+            if (debug) {
+                table[index - 1] = new String[] {
+                    Objects.toString(meta.getColumnName(index), ""), Objects.toString(name, ""),
+                    TYPE_NAMES.getOrDefault(type, Objects.toString(name, "")),
+                    Integer.toString(meta.isNullable(index))
+                };
             }
-            int columnNullable = metaData.isNullable(columnIndex);
-
-            String[] columnMetaData = {
-                    columnName == null ? "" : columnName,
-                    columnTypeName == null ? "" : columnTypeName,
-                    inferredColumnTypeName == null ? "" : inferredColumnTypeName,
-                    ((Integer) columnNullable).toString(),
-            };
-            tabularMetaData.add(columnMetaData);
-
-            List<Integer> columnsWithSameType = parsedMetaData.getOrDefault(columnType, new ArrayList<Integer>());
-            columnsWithSameType.add(columnIndex);
-            parsedMetaData.put(columnType, columnsWithSameType);
+            switch (type) {
+                case Types.DECIMAL:
+                case Types.NUMERIC:
+                    candidates[count++] = index;
+                    columns.put(index, createDefaultDecimalFieldInfo(
+                            meta.getPrecision(index), meta.getScale(index)));
+                    break;
+                case Types.TINYINT:
+                case Types.SMALLINT:
+                case Types.INTEGER:
+                case Types.BIGINT:
+                    if (isUnsigned(meta, index, type, name)) {
+                        columns.put(index, new OverriddenConsumer.UnsignedInteger(type));
+                        break;
+                    }
+                    if (type != Types.INTEGER) break;
+                    // Preserve the existing name-based INTEGER override.
+                    String column = meta.getColumnName(index);
+                    if (column != null && column.contains("DECIMAL")) {
+                        columns.put(index, createDefaultDecimalFieldInfo(
+                                meta.getPrecision(index), meta.getScale(index)));
+                    } else if ("org.sqlite.jdbc4.JDBC4ResultSet".equals(result.getClass().getName())) {
+                        // Xerial chooses INTEGER or BIGINT from the current value.
+                        // A later row in this SQLite column can need all 64 bits.
+                        columns.put(index, nullable(Types.BIGINT));
+                    }
+                    break;
+                case Types.ARRAY:
+                    candidates[count++] = index;
+                    arrayElements.put(index, inferElementJdbcType(name));
+                    break;
+                case Types.TIMESTAMP:
+                    if ("timestamptz".equalsIgnoreCase(name)) {
+                        columns.put(index, nullable(Types.TIMESTAMP_WITH_TIMEZONE));
+                    }
+                    break;
+                case Types.VARCHAR:
+                    if ("TIME".equalsIgnoreCase(name)) {
+                        columns.put(index, nullable(Types.TIME));
+                    }
+                    break;
+                case Types.BIT:
+                case Types.TIME:
+                    // pgjdbc bit(n) and timetz need lossless text. SQL Server
+                    // also uses the name "bit" for ordinary booleans.
+                    if ((type == Types.BIT && "bit".equals(name))
+                            || (type == Types.TIME && "timetz".equalsIgnoreCase(name))) {
+                        if (postgres == null) postgres = isPostgreSQL(result);
+                        if (postgres) columns.put(index, nullable(Types.VARCHAR));
+                    }
+                    break;
+                case Types.OTHER:
+                case Types.SQLXML:
+                case Types.ROWID:
+                case Types.NCLOB:
+                case Types.TIME_WITH_TIMEZONE:
+                case Types.DATALINK:
+                    // Flat types without a native Arrow representation.
+                    columns.put(index, nullable(Types.VARCHAR));
+                    break;
+                case Types.STRUCT:
+                case Types.JAVA_OBJECT:
+                case Types.DISTINCT:
+                case Types.REF:
+                case Types.REF_CURSOR:
+                    String detail = name == null || name.isEmpty()
+                            ? "" : String.format(", type name '%s'", name);
+                    throw new SQLException(String.format(
+                            "Column %d (%s) has JDBC type %s (%d%s), which has no flat "
+                            + "Arrow representation and is not auto-converted. "
+                            + "Cast the column to text in SQL to fetch it as a string.",
+                            index, meta.getColumnName(index), TYPE_NAMES.get(type), type, detail));
+                default:
+                    if (!TYPE_NAMES.containsKey(type)) {
+                        columns.put(index, vendorType(meta, index, type, name));
+                    }
+            }
+            // Reuse this classification instead of asking the driver again
+            // for type, precision, scale and nullability. A NOT NULL base
+            // column can still be NULL on the outer side of a join.
+            JdbcFieldInfo info = columns.get(index);
+            if (info == null) {
+                columns.put(index, nullable(type));
+            } else if (debug) {
+                logger.fine("Mapping column " + index + " (" + name + ") to "
+                        + TYPE_NAMES.get(info.getJdbcType()));
+            }
         }
-
-        if (logger.isLoggable(Level.FINE)) {
-            String[][] columnMetaDataArray = new String[tabularMetaData.size()][];
-            logger.fine("\n" + FlipTable.of(
-                    headers,
-                    tabularMetaData.toArray(columnMetaDataArray)
-            ));
+        decimalCandidates = Arrays.copyOf(candidates, count);
+        if (debug) {
+            String[] headers = {"columnName", "columnTypeName", "inferredColumnTypeName", "columnNullable"};
+            logger.fine("\n" + FlipTable.of(headers, table));
         }
+    }
 
-        return parsedMetaData;
+    private static JdbcFieldInfo nullable(int type) {
+        return new JdbcFieldInfo(type, ResultSetMetaData.columnNullable, 0, 0);
+    }
+
+    private static boolean isUnsigned(ResultSetMetaData meta, int index, int type, String name) {
+        // Connector/J includes UNSIGNED in the SQL name. SQL Server
+        // exposes its unsigned TINYINT as java.lang.Short. Avoid guessing
+        // from isSigned alone, which can also mean unknown signedness.
+        if (name != null && name.toUpperCase(Locale.ROOT).endsWith(" UNSIGNED")) return true;
+        if (type != Types.TINYINT) return false;
+        try {
+            return !meta.isSigned(index) && "java.lang.Short".equals(meta.getColumnClassName(index));
+        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+            return false;
+        }
+    }
+
+    // Oracle and SQL Server can report non-standard codes. Honor known
+    // numeric and temporal names, then fall back to the driver's getString.
+    private static JdbcFieldInfo vendorType(ResultSetMetaData meta, int index, int type, String name)
+            throws SQLException {
+        String upper = name == null ? "" : name.toUpperCase(Locale.ROOT);
+        if (upper.contains("BINARY_DOUBLE") || upper.contains("BINARY_FLOAT")) {
+            return nullable(Types.DOUBLE);
+        }
+        if (upper.contains("TIMESTAMP")) {
+            // A driver can also report TIMESTAMP WITHOUT TIME ZONE.
+            boolean zoned = upper.contains("WITH TIME ZONE")
+                    || upper.contains("WITH LOCAL TIME ZONE");
+            return nullable(zoned ? Types.TIMESTAMP_WITH_TIMEZONE : Types.TIMESTAMP);
+        }
+        logger.warning(String.format(
+                "Column %s (%s) reports unrecognized JDBC type %s ('%s'). Mapping to VARCHAR.",
+                index, meta.getColumnName(index), type, name));
+        return nullable(Types.VARCHAR);
     }
 
     /** True when the ResultSet belongs to a PostgreSQL connection, used to
@@ -69,252 +184,25 @@ public class ExplicitTypeMapper {
         try {
             String product = resultSet.getStatement().getConnection()
                     .getMetaData().getDatabaseProductName();
-            return product != null && product.toUpperCase().contains("POSTGRESQL");
+            return product != null && product.toUpperCase(Locale.ROOT).contains("POSTGRESQL");
         } catch (SQLException | RuntimeException e) {
             return false;
         }
     }
 
-    private JdbcFieldInfo createDefaultDecimalFieldInfo(int precision, int scale) {
+    private static JdbcFieldInfo createDefaultDecimalFieldInfo(int precision, int scale) {
         if (precision < 1) {
             // No declared precision (unbounded numeric): transfer as strings.
-            return new JdbcFieldInfo(Types.VARCHAR);
+            return nullable(Types.VARCHAR);
         }
         else {
             return new JdbcFieldInfo(
                     Types.DECIMAL,
+                    ResultSetMetaData.columnNullable,
                     precision,
                     scale
             );
         }
-    }
-
-    public Map<Integer, JdbcFieldInfo> createExplicitTypeMapping(ResultSet resultSet) throws SQLException {
-        Map<Integer, List<Integer>> parsedMetaData = parseMetaData(resultSet);
-
-        Map<Integer, JdbcFieldInfo> explicitMapping = new HashMap<>();
-
-        /* correctly marked as Decimal */
-        List<Integer> decimalColumnIndices = parsedMetaData.getOrDefault(Types.DECIMAL, new ArrayList<>());
-        decimalColumnIndices.addAll(parsedMetaData.getOrDefault(Types.NUMERIC, new ArrayList<>()));
-
-        /* inferred as Decimal */
-        for (int columnIndex: parsedMetaData.getOrDefault(Types.INTEGER, new ArrayList<>())) {
-            if (resultSet.getMetaData().getColumnName(columnIndex).contains("DECIMAL")) {
-                logger.fine(String.format("Inferred column %1s (%2s) as a Decimal", columnIndex, resultSet.getMetaData().getColumnName(columnIndex)));
-                decimalColumnIndices.add(columnIndex);
-            }
-        }
-
-        /* Detect columns whose JDBC type code is not recognized by the standard
-         * JDBCType enum (vendor-specific codes, e.g. Oracle INTERVALYM = -103,
-         * INTERVALDS = -104, VECTOR = -105..-108, BFILE = -13, JSON = 2016,
-         * BINARY_FLOAT/BINARY_DOUBLE = 100/101; SQL Server DATETIMEOFFSET = -155,
-         * SQL_VARIANT = -156). Try the column type NAME first for types with a
-         * better representation than a string; anything else falls back to
-         * VARCHAR via getString(), mirroring the Types.OTHER policy — such
-         * columns would otherwise fail with "Unmapped JDBC type".
-         * Some drivers (e.g. ojdbc) may return a null type name, so guard. */
-        for (int columnIndex = 1; columnIndex <= resultSet.getMetaData().getColumnCount(); columnIndex++) {
-            int columnType = resultSet.getMetaData().getColumnType(columnIndex);
-            String columnTypeName = resultSet.getMetaData().getColumnTypeName(columnIndex);
-            try {
-                JDBCType.valueOf(columnType);
-            } catch (IllegalArgumentException e) {
-                String upperTypeName = columnTypeName == null ? "" : columnTypeName.toUpperCase();
-                if (upperTypeName.contains("BINARY_DOUBLE") || upperTypeName.contains("BINARY_FLOAT")) {
-                    explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.DOUBLE));
-                    logger.fine(String.format(
-                            "Detected column %1s (%2s) as DOUBLE from type name '%3s' (JDBC type %4$s)",
-                            columnIndex, resultSet.getMetaData().getColumnName(columnIndex),
-                            columnTypeName, columnType));
-                } else if (upperTypeName.contains("TIMESTAMP") && upperTypeName.contains("TIME ZONE")) {
-                    explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.TIMESTAMP_WITH_TIMEZONE));
-                    logger.fine(String.format(
-                            "Detected column %1s (%2s) as TIMESTAMP_WITH_TIMEZONE from type name '%3s' (JDBC type %4$s)",
-                            columnIndex, resultSet.getMetaData().getColumnName(columnIndex),
-                            columnTypeName, columnType));
-                } else if (upperTypeName.contains("TIMESTAMP")) {
-                    explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.TIMESTAMP));
-                    logger.fine(String.format(
-                            "Detected column %1s (%2s) as TIMESTAMP from type name '%3s' (JDBC type %4$s)",
-                            columnIndex, resultSet.getMetaData().getColumnName(columnIndex),
-                            columnTypeName, columnType));
-                } else {
-                    explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.VARCHAR));
-                    logger.warning(String.format(
-                            "Column %1s (%2s) reports unrecognized JDBC type %3$s ('%4s'); "
-                            + "mapping to VARCHAR for string retrieval.",
-                            columnIndex, resultSet.getMetaData().getColumnName(columnIndex),
-                            columnType, columnTypeName));
-                }
-            }
-        }
-
-        /* Detect TIMESTAMPTZ columns (e.g., PostgreSQL reports them as Types.TIMESTAMP) */
-        List<Integer> timestamptzColumnIndices = new ArrayList<>();
-        for (int columnIndex = 1; columnIndex <= resultSet.getMetaData().getColumnCount(); columnIndex++) {
-            int columnType = resultSet.getMetaData().getColumnType(columnIndex);
-            String columnTypeName = resultSet.getMetaData().getColumnTypeName(columnIndex);
-            if (columnType == Types.TIMESTAMP && "timestamptz".equalsIgnoreCase(columnTypeName)) {
-                timestamptzColumnIndices.add(columnIndex);
-                logger.fine(String.format("Detected column %1s (%2s) as TIMESTAMPTZ, overriding to TIMESTAMP_WITH_TIMEZONE",
-                        columnIndex, resultSet.getMetaData().getColumnName(columnIndex)));
-            }
-        }
-        for (int columnIndex : timestamptzColumnIndices) {
-            explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.TIMESTAMP_WITH_TIMEZONE));
-        }
-
-        /* Detect TIME columns misreported as VARCHAR (e.g., SQLite JDBC) */
-        for (int columnIndex = 1; columnIndex <= resultSet.getMetaData().getColumnCount(); columnIndex++) {
-            int columnType = resultSet.getMetaData().getColumnType(columnIndex);
-            String columnTypeName = resultSet.getMetaData().getColumnTypeName(columnIndex);
-            if (columnType == Types.VARCHAR && "TIME".equalsIgnoreCase(columnTypeName)) {
-                explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.TIME));
-                logger.fine(String.format("Detected column %1s (%2s) as TIME (was reported as VARCHAR)",
-                        columnIndex, resultSet.getMetaData().getColumnName(columnIndex)));
-            }
-        }
-
-        /* Map Types.OTHER columns to VARCHAR (e.g., PostgreSQL inet/interval/uuid/json,
-         * HSQLDB OTHER/OBJECT columns). Arrow's JDBC adapter has no native representation
-         * for OTHER, and getString() is the JDBC-sanctioned universal fallback, so every
-         * OTHER column is read as a string regardless of its type name. Structured types
-         * (STRUCT/REF/JAVA_OBJECT/DISTINCT/REF_CURSOR) are NOT covered and still fail —
-         * stringifying a composite silently would be worse than a clear error. */
-        for (int columnIndex = 1; columnIndex <= resultSet.getMetaData().getColumnCount(); columnIndex++) {
-            int columnType = resultSet.getMetaData().getColumnType(columnIndex);
-            String columnTypeName = resultSet.getMetaData().getColumnTypeName(columnIndex);
-            if (columnType == Types.OTHER) {
-                explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.VARCHAR));
-                logger.fine(String.format(
-                        "Column %1s (%2s) has JDBC type OTHER ('%3s'), mapping to VARCHAR for string retrieval.",
-                        columnIndex, resultSet.getMetaData().getColumnName(columnIndex),
-                        columnTypeName));
-            }
-        }
-
-        /* Structured types have no flat representation: stringifying a
-         * composite silently would be worse than an error. Fail fast, at
-         * iterator-creation time, with the column and type named, instead
-         * of Arrow's generic "Unmapped JDBC type" / "No consumer for Arrow
-         * type" from deep inside the adapter (#153). */
-        int[] structuredTypes = {
-                Types.STRUCT, Types.JAVA_OBJECT, Types.DISTINCT, Types.REF, Types.REF_CURSOR};
-        for (int structuredType : structuredTypes) {
-            for (int columnIndex : parsedMetaData.getOrDefault(structuredType, new ArrayList<>())) {
-                String columnName = resultSet.getMetaData().getColumnName(columnIndex);
-                String typeName = resultSet.getMetaData().getColumnTypeName(columnIndex);
-                String typeDetail = (typeName == null || typeName.isEmpty())
-                        ? "" : String.format(", type name '%s'", typeName);
-                throw new SQLException(String.format(
-                        "Column %d (%s) has JDBC type %s (%d%s), which has no flat "
-                        + "Arrow representation and is not auto-converted. "
-                        + "Cast the column to text in SQL to fetch it as a string.",
-                        columnIndex, columnName,
-                        JDBCType.valueOf(structuredType).getName(), structuredType, typeDetail));
-            }
-        }
-
-        /* Map flat types with no native Arrow representation to VARCHAR so they are
-         * read as strings via getString():
-         * - SQLXML (2009): document text
-         * - ROWID (-8): e.g., Oracle ROWID pseudo-columns
-         * - NCLOB (2011): national-character LOBs (CLOB is handled natively)
-         * - TIME_WITH_TIMEZONE (2013): no Arrow time-with-zone type
-         * - DATALINK (70): URL text */
-        int[] stringFallbackTypes = {
-                Types.SQLXML, Types.ROWID, Types.NCLOB, Types.TIME_WITH_TIMEZONE, Types.DATALINK};
-        for (int fallbackType : stringFallbackTypes) {
-            for (int columnIndex : parsedMetaData.getOrDefault(fallbackType, new ArrayList<>())) {
-                explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.VARCHAR));
-                logger.fine(String.format(
-                        "Column %1s (%2s) is %3s type, mapping to VARCHAR for string retrieval.",
-                        columnIndex, resultSet.getMetaData().getColumnName(columnIndex),
-                        JDBCType.valueOf(fallbackType).getName()));
-            }
-        }
-
-        /* PostgreSQL bit(n) columns are reported as Types.BIT with type name
-         * "bit", exactly like boolean ("bool"), and pgjdbc cannot convert
-         * multi-bit strings to boolean ("Cannot cast to boolean"). JDBC
-         * metadata cannot distinguish bit(1) from bit(n) (pgjdbc reports no
-         * precision), so every PG "bit" column is read as its string form
-         * ("10101"). Gated on the database product name: SQL Server also
-         * reports its BIT columns as lowercase "bit" (real booleans), and
-         * MySQL reports "BIT" (uppercase, already excluded by the
-         * case-sensitive equals) - both keep the boolean path. */
-        boolean isPostgres = isPostgreSQL(resultSet);
-        for (int columnIndex = 1; columnIndex <= resultSet.getMetaData().getColumnCount(); columnIndex++) {
-            int columnType = resultSet.getMetaData().getColumnType(columnIndex);
-            String columnTypeName = resultSet.getMetaData().getColumnTypeName(columnIndex);
-            if (isPostgres && columnType == Types.BIT && "bit".equals(columnTypeName)) {
-                explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.VARCHAR));
-                logger.fine(String.format(
-                        "Detected column %1s (%2s) as a PostgreSQL bit string, mapping to VARCHAR.",
-                        columnIndex, resultSet.getMetaData().getColumnName(columnIndex)));
-            }
-        }
-
-        /* PostgreSQL timetz (TIME WITH TIME ZONE) is reported as Types.TIME,
-         * and the time path silently mangles the offset. Read the driver's
-         * rendering instead, which preserves it ("10:30:00+02"). */
-        for (int columnIndex = 1; columnIndex <= resultSet.getMetaData().getColumnCount(); columnIndex++) {
-            int columnType = resultSet.getMetaData().getColumnType(columnIndex);
-            String columnTypeName = resultSet.getMetaData().getColumnTypeName(columnIndex);
-            if (isPostgres && columnType == Types.TIME && "timetz".equalsIgnoreCase(columnTypeName)) {
-                explicitMapping.put(columnIndex, new JdbcFieldInfo(Types.VARCHAR));
-                logger.fine(String.format(
-                        "Detected column %1s (%2s) as TIMETZ, mapping to VARCHAR to preserve the offset.",
-                        columnIndex, resultSet.getMetaData().getColumnName(columnIndex)));
-            }
-        }
-
-        /* ARRAY columns are now read natively via the C Data Interface.
-         * Element type mapping is handled by createArraySubTypeMapping(). */
-
-        for (int columnIndex: decimalColumnIndices) {
-            int precision = resultSet.getMetaData().getPrecision(columnIndex);
-            int scale = resultSet.getMetaData().getScale(columnIndex);
-            String columnName = resultSet.getMetaData().getColumnName(columnIndex);
-            JdbcFieldInfo decimalFieldInfo = createDefaultDecimalFieldInfo(precision, scale);
-            explicitMapping.put(columnIndex, decimalFieldInfo);
-            logger.fine(String.format("Detected column %1s (%2s) as a Decimal: (%3s, %4s) -> (%5s, %6s)",
-                    columnIndex, columnName, precision, scale,
-                    decimalFieldInfo.getPrecision(), decimalFieldInfo.getScale()
-                    )
-            );
-        }
-
-        return explicitMapping;
-    }
-
-    /**
-     * Build element-type mappings for ARRAY columns so the upstream Arrow JDBC
-     * adapter can create the correct ListVector child vectors.
-     * Called separately from createExplicitTypeMapping because the Arrow config
-     * builder consumes these via a dedicated setter.
-     */
-    public Map<Integer, JdbcFieldInfo> createArraySubTypeMapping(ResultSet resultSet) throws SQLException {
-        Map<Integer, JdbcFieldInfo> arraySubTypes = new HashMap<>();
-        ResultSetMetaData metaData = resultSet.getMetaData();
-
-        for (int columnIndex = 1; columnIndex <= metaData.getColumnCount(); columnIndex++) {
-            if (metaData.getColumnType(columnIndex) != Types.ARRAY) {
-                continue;
-            }
-
-            String typeName = metaData.getColumnTypeName(columnIndex);
-            JdbcFieldInfo elementFieldInfo = inferElementJdbcType(typeName);
-            arraySubTypes.put(columnIndex, elementFieldInfo);
-
-            logger.fine(String.format(
-                    "ARRAY column %d (%s) element type inferred as %s from type name '%s'",
-                    columnIndex, metaData.getColumnName(columnIndex),
-                    JDBCType.valueOf(elementFieldInfo.getJdbcType()).getName(), typeName));
-        }
-        return arraySubTypes;
     }
 
     /**
@@ -324,7 +212,29 @@ public class ExplicitTypeMapper {
      * for any JDBC type, so elements come through as strings.
      */
     /*package*/ JdbcFieldInfo inferElementJdbcType(String columnTypeName) {
-        String upper = columnTypeName.toUpperCase().trim();
+        String upper = Objects.toString(columnTypeName, "").toUpperCase(Locale.ROOT).trim();
+
+        // Trino's scalar array names use ARRAY(type). The driver returns
+        // boxed elements through getArray() and has no nested ResultSet.
+        if (upper.startsWith("ARRAY(") && upper.endsWith(")")) {
+            String element = upper.substring(6, upper.length() - 1).trim();
+            switch (element) {
+                case "TINYINT": return new JdbcFieldInfo(Types.TINYINT);
+                case "SMALLINT": return new JdbcFieldInfo(Types.SMALLINT);
+                case "INTEGER": return new JdbcFieldInfo(Types.INTEGER);
+                case "BIGINT": return new JdbcFieldInfo(Types.BIGINT);
+                case "REAL": return new JdbcFieldInfo(Types.REAL);
+                case "DOUBLE": return new JdbcFieldInfo(Types.DOUBLE);
+                case "BOOLEAN": return new JdbcFieldInfo(Types.BOOLEAN);
+                case "VARBINARY": return new JdbcFieldInfo(Types.VARBINARY);
+                case "DATE": return new JdbcFieldInfo(Types.DATE);
+                case "VARCHAR": return new JdbcFieldInfo(Types.VARCHAR);
+                default:
+                    if (element.startsWith("VARCHAR(") || element.startsWith("DECIMAL(")) {
+                        return new JdbcFieldInfo(Types.VARCHAR);
+                    }
+            }
+        }
 
         // PostgreSQL: _int4, _int8, _float4, _float8, _varchar, _text, _bool
         // HSQLDB:     INTEGER ARRAY, VARCHAR ARRAY, etc.

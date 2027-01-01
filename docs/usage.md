@@ -12,12 +12,14 @@ Requires Python 3.9+ and a JDK (8+). JPype and PyArrow are installed automatical
 
 ```bash
 pip install "JayDeBeApiArrow[pandas]"   # pandas DataFrame support
+pip install "JayDeBeApiArrow[fast]"     # NumPy row conversion
 ```
 
 Or with uv:
 
 ```bash
 uv add "JayDeBeApiArrow[pandas]"
+uv add "JayDeBeApiArrow[fast]"
 ```
 
 ### Development
@@ -25,6 +27,7 @@ uv add "JayDeBeApiArrow[pandas]"
 ```bash
 git clone https://github.com/HenryNebula/jaydebeapiArrow.git
 cd jaydebeapiArrow
+bash test/build.sh
 uv sync --group dev
 ```
 
@@ -42,7 +45,9 @@ import jaydebeapiarrow
 
 Everything else - `connect()`, `execute()`, `fetchall()`, `fetchone()`, `fetchmany()`, `executemany()`, parameter binding, transactions - works identically. No code changes needed.
 
-The drop-in path still benefits from the Arrow fast path under the hood: data is converted to Arrow record batches in-JVM (bypassing the slow row-by-row JPype serialization), then converted to Python tuples for DB-API 2.0 compatibility. This alone gives a **~6.8x speedup** over the original jaydebeapi at 5M rows.
+The driver converts JDBC results to Arrow record batches inside the JVM.
+Python converts each batch into DB-API tuples. See the [benchmarks](benchmarks.md)
+for timings and the distinction between tuple reads and Arrow-only reads.
 
 ```python
 import jaydebeapiarrow
@@ -56,38 +61,174 @@ conn = jaydebeapiarrow.connect(
 
 curs = conn.cursor()
 curs.execute("SELECT * FROM large_table")
-rows = curs.fetchall()  # standard DB-API - but ~7x faster than jaydebeapi
+rows = curs.fetchall()  # list of Python tuples
 curs.close()
 conn.close()
 ```
 
-## Native Arrow API
+## Bulk reads across JDBC drivers
 
-For maximum performance, use the Arrow-native methods to skip the tuple conversion entirely:
+All JDBC drivers use the same reader. Java turns each result into Arrow batches
+and passes their buffers to PyArrow. Row fetches then convert those batches to
+tuples. The optional `fast` extra installs NumPy for this last step. Rebuild the
+Java extension JAR before installing from a checkout.
 
-```python
-with conn.cursor() as curs:
-    curs.execute("SELECT * FROM large_table")
-
-    # Streaming - yields pyarrow.RecordBatch objects (memory-efficient for huge results)
-    for batch in curs.fetch_arrow_batches():
-        print(batch.num_rows)
-
-    # All-at-once - returns a single pyarrow.Table
-    table = curs.fetch_arrow_table()
-
-    # Direct to pandas
-    df = curs.fetch_df()
+```sh
+bash test/build.sh
+python -m pip install -e '.[fast]'
 ```
 
-| Method | Returns | Speedup vs jaydebeapi | Use Case |
-|---|---|---|---|
-| `fetchall()` / `fetchone()` / `fetchmany()` | `tuple` / `list[tuple]` | ~6.8x | Drop-in replacement, DB-API compatibility |
-| `fetch_arrow_batches()` | `Iterator[pyarrow.RecordBatch]` | ~23.7x | Streaming large results |
-| `fetch_arrow_table()` | `pyarrow.Table` | ~23.7x | All data at once |
-| `fetch_df()` | `pandas.DataFrame` | ~23.7x | Quick path to pandas (requires `pip install jaydebeapiarrow[pandas]`) |
+Use the usual DB-API methods. `cursor.fetchall()` returns a list of tuples.
+If NumPy is available, batches of at least 128 rows convert common columns in bulk.
+Unsupported types and values outside the fast conversion range use PyArrow's scalar conversion.
+Without NumPy, the reader uses Arrow compute functions and Python's buffer protocol
+for common numeric, text, binary, date, time, timestamp and list columns. It can
+convert short strings and naive microsecond timestamps in groups of up to 4,096
+values. Embedded NUL characters and empty strings survive conversion. SQL NULL
+values become Python `None`.
+Timestamp arrays mapped to Arrow timestamps preserve microseconds. Zoned values
+use the UTC instant, including offsets that cross a date boundary.
 
-The performance gap between Drop-in and Native grows with column count, because the tuple conversion cost scales linearly with the number of cells. See [Benchmarks](benchmarks.md) for details.
+For large results, `fetchall()` can convert one batch to Python objects on a worker while the
+calling thread reads the next batch through JDBC. The worker never accesses the connection,
+statement or result set. It finishes before `fetchall()` returns or raises. Small batches
+and batches larger than 8 MiB convert on the calling thread. This releases oversized
+buffers before the next read, even with an explicit row window. The returned list
+still needs memory for every row. To bound Python memory, consume batches as they arrive.
+
+```python
+with conn.cursor() as cursor:
+    cursor.execute("SELECT * FROM readings")
+    for batch in cursor.fetch_arrow_batches():
+        process(batch)
+```
+
+An adaptive bulk read starts with **up to 1,024 rows**. Later batches can grow to
+32,768 rows. The reader targets about 8 MiB overall and limits the window to
+131,072 cells, so very wide queries use shorter batches. The reader estimates the next batch
+from the number of columns and the previous batch's byte counts. For each text
+column it targets about 1 MiB of UTF-8 data. For example, a column averaging
+256 encoded bytes per row limits the next window to 4,096 rows.
+If variable-width values grow suddenly, the reader can close a batch
+as soon as the current row takes the payload to the target. A single row can exceed
+that target. Buffer capacity, Python objects and any memory the driver uses are extra.
+The driver may materialize an entire JDBC array in memory. When an array
+contains primitive values without a NULL mask, the reader uses the nested
+result set to distinguish missing elements from zero and false.
+
+With the default `arraysize`, `fetchone()` and small `fetchmany()` calls read
+up to 1,024 rows into a shared buffer at a time. The same approximate 8 MiB
+payload target applies when text, binary or array values are large. For large `fetchmany(size)`
+calls, the window can grow to match the request within the bulk limits. A later
+`fetchone()` goes back to the smaller window. A switch to `fetchall()` or an
+Arrow fetch resumes adaptive batching. For a fixed window, leave
+`cursor.arrow_batch_bytes` at its default of `None` and set
+`cursor.arraysize` above one before the first fetch. For example, `cursor.arraysize = 1024`
+keeps the previous conversion window. A fixed window has a minimum of 1,024 rows.
+The setting also controls how many rows `fetchmany()` returns by default.
+
+When you retain an entire table, `fetch_arrow_table()` can compact large,
+mostly empty buffers in the JVM before exporting them. This helps when a
+query ends just past a batch boundary or a column of long text or binary
+values gives way to short values or NULLs. Only adaptive table reads can
+trigger this copy. `fetch_arrow_batches()` and the row methods skip it.
+
+A cursor can switch between row and batch fetches. Multiple batch generators
+on the same cursor share a single position. Each fetch advances it for all
+readers. Closing one generator leaves unread rows available to the others.
+Closing the cursor or executing another statement ends that result.
+
+If a JDBC read or row conversion fails, execute the statement again before
+fetching more rows. A forward-only result set may already have advanced past
+the failed batch. Subsequent fetches raise `ProgrammingError` until a new
+statement executes.
+
+Arrow fields allow NULL because
+some drivers report a base column’s NOT NULL constraint even in an outer join.
+
+If you replace the Python package or rebuild the extension JAR, restart any existing
+JVM. A previously loaded extension can have an incompatible C Data interface.
+
+### Arrow batch size in bytes
+
+Set `cursor.arrow_batch_bytes` before the first fetch of a result to target
+a smaller or larger Arrow batch. For example, this targets 512 KiB per batch
+when reading a wide result.
+
+```python
+with conn.cursor() as cursor:
+    cursor.arrow_batch_bytes = 512 * 1024
+    cursor.execute("SELECT * FROM readings")
+    for batch in cursor.fetch_arrow_batches():
+        process(batch)
+```
+
+Use an integer from 1 through 2,147,483,647. The target applies to row and Arrow
+fetches, including after closing a batch generator. Later changes apply to the
+next result. Set `None` to restore the usual adaptive 8 MiB target or fixed row
+window. With an explicit byte target, the row window set by `arraysize` above
+one becomes a ceiling and batches may be shorter. The usual adaptive row and
+column limits still apply. The default count for `fetchmany()` stays the same.
+
+The target estimates Arrow data, null bitmaps and offsets. A single large row
+can overshoot it. Allocation padding, JDBC buffering, conversion work and any
+batches or rows you retain also use memory. Smaller batches can increase the
+number of Java calls. Process batches as they arrive to avoid retaining the
+whole result in `fetch_arrow_table()` or `fetchall()`.
+
+### JDBC fetch size
+
+A JDBC driver can buffer a whole result during `execute()`, before Arrow conversion
+starts. Set `cursor.jdbc_fetch_size` **before** execution to ask the driver for
+a particular number of rows per fetch. The setting applies to subsequent
+`execute()` calls on this cursor. It leaves the active result and `executemany()`
+unchanged.
+
+```python
+with conn.cursor() as cursor:
+    cursor.jdbc_fetch_size = 8192
+    cursor.execute("SELECT * FROM readings")
+    for batch in cursor.fetch_arrow_batches():
+        process(batch)
+```
+
+The default `None` leaves the driver's fetch settings alone. Set an integer
+from 0 through 2,147,483,647 to call JDBC `setFetchSize()` on each new statement.
+Zero asks the driver to ignore the hint. A driver may ignore a positive hint
+or require additional connection settings. If the driver rejects the hint,
+`execute()` raises an error without retrying the statement.
+
+This hint does not limit the result size or guarantee a memory bound. It leaves
+autocommit and transaction boundaries unchanged. Use `cursor.arraysize` to
+control the Arrow conversion window and the default `fetchmany()` count.
+
+## Native Arrow API
+
+Choose the method that matches the data your application needs. Each fetch consumes
+rows, so execute the query again to try another method on the same result.
+
+```python
+with conn.cursor() as cursor:
+    cursor.execute("SELECT * FROM large_table")
+    table = cursor.fetch_arrow_table()
+    # The table remains readable after the cursor closes.
+```
+
+| Method | Returns | When to use it |
+|---|---|---|
+| `fetchone()` | `tuple` or `None` | Read one row |
+| `fetchmany()` | `list[tuple]` | Process a fixed number of Python rows at a time |
+| `fetchall()` | `list[tuple]` | Materialize all remaining Python rows |
+| `fetch_arrow_batches()` | `Iterator[pyarrow.RecordBatch]` | Process columnar batches incrementally |
+| `fetch_arrow_table()` | `pyarrow.Table` | Retain all remaining batches as a table |
+| `fetch_df()` | `pandas.DataFrame` | Convert the result to pandas with the `pandas` extra installed |
+
+Arrow batches share buffers with the JVM. Release batches, tables and any views of them
+before shutting down the JVM. A module-level reference that survives until interpreter
+shutdown can produce a Java C Data release warning. Keeping these objects in a function
+lets Python release them when the function returns.
+
+See [Benchmarks](benchmarks.md) for separate timings of tuple and Arrow reads.
 
 ## Connecting
 
@@ -117,6 +258,51 @@ conn = jaydebeapiarrow.connect(
     "/path/to/pgjdbc.jar"
 )
 ```
+
+### PostgreSQL bulk read settings
+
+The shared reader works with ordinary connection properties. For a large pgjdbc
+read on a dedicated connection, the [benchmark](benchmarks.md#postgresql-and-psycopg2)
+also tests binary transfer and JDBC fetch hints of 8,192 and 32,768 rows
+inside a transaction. These settings leave the Arrow conversion window adaptive.
+
+```python
+import jaydebeapiarrow
+
+
+def read_postgres(url, user, password, jar):
+    properties = {
+        "user": user,
+        "password": password,
+        "prepareThreshold": "-1",
+    }
+    with jaydebeapiarrow.connect("org.postgresql.Driver", url, properties, jars=[jar]) as conn:
+        conn.jconn.setAutoCommit(False)
+        try:
+            with conn.cursor() as cursor:
+                cursor.jdbc_fetch_size = 8192
+                cursor.execute("SELECT * FROM benchmark_test")
+                return cursor.fetchall()
+        finally:
+            conn.rollback()
+```
+
+For this SELECT, pgjdbc can use binary transfer for supported types. A fetch window
+allows it to read the result in chunks inside a transaction. The example ends its
+dedicated read transaction with a rollback. Use your application's transaction
+boundaries when a connection also carries writes. `fetchall()` still retains the
+full Python list. To process one batch at a time, consume `fetch_arrow_batches()`
+inside the cursor block instead.
+
+For this five-million-row test, setting `cursor.jdbc_fetch_size = 32768`
+reduced the time to fetch all tuples in both measured rounds with NumPy. A larger hint can reduce round trips and give
+the driver more rows to buffer. Compare both settings with representative
+row widths, especially when the result includes large values.
+
+The prepare threshold is specific to pgjdbc. The fetch hint uses standard JDBC
+`setFetchSize()`. Other drivers decide whether and how to honor it. If a connection
+already sets pgjdbc's `defaultRowFetchSize`, leave `cursor.jdbc_fetch_size` at
+`None` to preserve that default.
 
 ### Context Manager
 
@@ -222,6 +408,8 @@ df = curs.fetch_df()
 |---|---|
 | `rowcount` | Number of rows produced/affected by the last `execute*()`. `-1` if no execute has been performed or the count cannot be determined (e.g. SELECT queries). |
 | `lastrowid` | The auto-generated key from the last `INSERT` on a table with an identity/auto-increment column. `None` if no key was generated or the table has no identity column. Uses JDBC `getGeneratedKeys()`. |
+| `arrow_batch_bytes` | Optional Arrow batch size target in bytes. Defaults to `None`. |
+| `jdbc_fetch_size` | Optional JDBC row-count hint for future `execute()` calls. Defaults to `None`. |
 | `description` | Column metadata for the last query. `None` before execution. |
 
 !!! note "Oracle limitation"
@@ -240,7 +428,7 @@ See [Data Mapping - Parameter Binding](data-mapping.md#parameter-binding) for th
 ## Connection Management
 
 ```python
-# Transactions (autocommit is off by default)
+# Check the JDBC connection's autocommit setting when managing transactions.
 conn.commit()
 conn.rollback()
 
@@ -361,6 +549,8 @@ Any database with a JDBC driver should work. Confirmed compatibility:
 | SQL Server | `com.microsoft.sqlserver.jdbc.SQLServerDriver` |
 | DB2 | `com.ibm.db2.jcc.DB2Driver` |
 | HSQLDB | `org.hsqldb.jdbcDriver` |
+| Apache Drill | `org.apache.drill.jdbc.Driver` |
+| Trino | `io.trino.jdbc.TrinoDriver` |
 | Teradata | `com.teradata.jdbc.TeraDriver` |
 | Netezza | `org.netezza.Driver` |
 | Mimer SQL | `com.mimer.jdbc.Driver` |

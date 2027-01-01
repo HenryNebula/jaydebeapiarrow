@@ -21,19 +21,23 @@ import java.math.RoundingMode;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Calendar;
-import java.util.TimeZone;
+import java.util.Collections;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.logging.Logger;
 
+import org.apache.arrow.adapter.jdbc.JdbcParameterBinder;
+import org.apache.arrow.adapter.jdbc.JdbcToArrowConfig;
+import org.apache.arrow.adapter.jdbc.JdbcToArrowConfigBuilder;
+import org.apache.arrow.adapter.jdbc.binder.DateDayBinder;
+import org.apache.arrow.adapter.jdbc.binder.DateMilliBinder;
+import org.apache.arrow.adapter.jdbc.binder.TimeStampBinder;
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
-import org.apache.arrow.vector.ipc.ArrowReader;
-import org.apache.arrow.adapter.jdbc.ArrowVectorIterator;
-import org.apache.arrow.adapter.jdbc.JdbcParameterBinder;
-import org.apache.arrow.adapter.jdbc.JdbcToArrow;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.DateMilliVector;
 import org.apache.arrow.vector.FieldVector;
@@ -43,35 +47,69 @@ import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.TimeSecVector;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
-import org.apache.arrow.adapter.jdbc.JdbcToArrowConfig;
-import org.apache.arrow.adapter.jdbc.JdbcToArrowConfigBuilder;
-import org.apache.arrow.adapter.jdbc.binder.TimeStampBinder;
-import org.apache.arrow.adapter.jdbc.binder.DateDayBinder;
-import org.apache.arrow.adapter.jdbc.binder.DateMilliBinder;
+import org.apache.arrow.vector.complex.ListVector;
+import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.FieldType;
+
 import org.jaydebeapiarrow.extension.binder.Time32BinderWithCalendar;
 import org.jaydebeapiarrow.extension.binder.Time64BinderWithCalendar;
 import org.jaydebeapiarrow.extension.consumer.OverriddenConsumer;
 
-
 public class JDBCUtils {
+    // Version 5 also distinguishes retained tables from transient batches.
+    public static final int READER_API_VERSION = 5;
 
     private static final Logger logger = Logger.getLogger(JDBCUtils.class.getName());
 
     private static final Calendar utcCalendar = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
 
-    public JDBCUtils() {}
-
     /**
-     * Export a VectorSchemaRoot as a single Arrow RecordBatch via the C Data Interface.
-     * Returns [arrayAddress, schemaAddress] — Python imports via pa.RecordBatch._import_from_c().
-     * Python takes ownership of the C data and will call the release callbacks.
+     * The caller owns both top-level C structs. The C Data release callbacks
+     * own their contents, including references to the exported vector buffers.
      */
-    public static long[] exportNextBatch(VectorSchemaRoot root) throws Exception {
+    public static void exportNextBatch(VectorSchemaRoot root, long arrayAddress,
+                                       long schemaAddress) throws Exception {
+        try (ArrowSchema schema = ArrowSchema.wrap(schemaAddress)) {
+            Data.exportSchema(AllocatorSingleton.getExportAllocator(), root.getSchema(), null, schema);
+        }
+        exportNextBatch(root, arrayAddress);
+    }
+
+    /** Subsequent batches of a result set only need a new ArrowArray. */
+    public static void exportNextBatch(VectorSchemaRoot root, long arrayAddress) {
+        for (FieldVector vector : root.getFieldVectors()) {
+            ensureEmptyOffsets(vector);
+        }
+        // A record batch is a struct with no null rows. Borrow the columns
+        // by position (labels may repeat) to avoid unloading an IPC batch
+        // and creating another set of vectors for every export.
         BufferAllocator allocator = AllocatorSingleton.getExportAllocator();
-        ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
-        ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
-        Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
-        return new long[]{arrowArray.memoryAddress(), arrowSchema.memoryAddress()};
+        try (ArrowArray array = ArrowArray.wrap(arrayAddress);
+             StructVector view = new StructVector("", allocator,
+                     FieldType.notNullable(ArrowType.Struct.INSTANCE), null) {
+                 @Override
+                 public List<FieldVector> getChildrenFromFields() {
+                     return root.getFieldVectors();
+                 }
+             }) {
+            view.loadFieldBuffers(new ArrowFieldNode(root.getRowCount(), 0),
+                    Collections.singletonList(null));
+            Data.exportVector(allocator, view, null, array);
+        }
+    }
+
+    private static void ensureEmptyOffsets(FieldVector vector) {
+        // Arrow 16 may export an uninitialized first offset for an empty
+        // string/binary vector, including the child of an empty list.
+        if (vector instanceof BaseVariableWidthVector && vector.getValueCount() == 0
+                && vector.getOffsetBuffer().capacity() == 0) {
+            ((BaseVariableWidthVector) vector).allocateNew(1L, 1);
+        } else if (vector instanceof ListVector) {
+            ensureEmptyOffsets(((ListVector) vector).getDataVector());
+        }
     }
 
     public static void prepareStatementFromStream(long cStreamPointer, PreparedStatement statement, boolean isBatch) throws Exception {
@@ -150,27 +188,36 @@ public class JDBCUtils {
         }
     }
 
-    public static ArrowVectorIterator convertResultSetToIterator(ResultSet resultSet, int batchSize) throws Exception {
-        BufferAllocator allocator = AllocatorSingleton.getChildAllocator();
-        ExplicitTypeMapper typeMapper = new ExplicitTypeMapper();
-        OverriddenConsumer overriden_consumer = new OverriddenConsumer();
-        JdbcToArrowConfig arrow_jdbc_config = (
+    /** Zero selects adaptive bulk reads. Positive sizes request a fixed window. */
+    public static JdbcBatchIterator convertResultSetToIterator(ResultSet resultSet, int batchSize)
+            throws Exception {
+        return convertResultSetToIterator(resultSet, batchSize, 0);
+    }
+
+    /** A positive byte target makes batchSize a ceiling even on fixed-window reads. */
+    public static JdbcBatchIterator convertResultSetToIterator(
+            ResultSet resultSet, int batchSize, int batchBytes) throws Exception {
+        if (batchBytes < 0) throw new IllegalArgumentException("Negative Arrow byte target");
+        boolean adaptive = batchSize == 0;
+        // Each exported batch can outlive its cursor. The shared read allocator
+        // accounts for the buffers until their last Python reference is gone.
+        BufferAllocator allocator = AllocatorSingleton.getExportAllocator();
+        ExplicitTypeMapper typeMapper = new ExplicitTypeMapper(resultSet);
+        OverriddenConsumer consumer = new OverriddenConsumer();
+        JdbcToArrowConfig config = (
             new JdbcToArrowConfigBuilder()
             .setAllocator(allocator)
             .setCalendar(utcCalendar)
-            .setTargetBatchSize(batchSize)
+            .setTargetBatchSize(adaptive ? JdbcBatchIterator.MAX_BULK_ROWS : batchSize)
             .setBigDecimalRoundingMode(RoundingMode.HALF_UP)
-            .setExplicitTypesByColumnIndex(typeMapper.createExplicitTypeMapping(resultSet))
-            .setArraySubTypeByColumnIndexMap(typeMapper.createArraySubTypeMapping(resultSet))
-            .setJdbcToArrowTypeConverter((jdbcFieldInfo) -> overriden_consumer.getJdbcToArrowTypeConverter(jdbcFieldInfo))
+            .setExplicitTypesByColumnIndex(typeMapper.columns)
+            .setArraySubTypeByColumnIndexMap(typeMapper.arrayElements)
+            .setJdbcToArrowTypeConverter(consumer::getJdbcToArrowTypeConverter)
             .setJdbcConsumerGetter(OverriddenConsumer::getConsumer)
             .build()
         );
-        ArrowVectorIterator iterator = JdbcToArrow.sqlToArrowVectorIterator(resultSet, arrow_jdbc_config);
-        return iterator;
+        return new JdbcBatchIterator(resultSet, config, batchSize, typeMapper.decimalCandidates,
+                batchBytes);
     }
 
 }
-
-
-

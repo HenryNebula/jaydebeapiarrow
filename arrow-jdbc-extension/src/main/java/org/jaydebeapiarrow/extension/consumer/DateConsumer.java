@@ -74,7 +74,7 @@ public class DateConsumer {
         @Override
         public void consume(ResultSet resultSet) throws SQLException {
             long millis = TimeUtils.parseDateAsMilliSeconds(resultSet, columnIndexInResultSet, calendar, useLegacy);
-            if (!resultSet.wasNull()) {
+            if (TimeUtils.isPresent(resultSet, millis)) {
                 // for fixed width vectors, we have allocated enough memory proactively,
                 // so there is no need to call the setSafe method here.
                 vector.set(currentIndex, Math.toIntExact(TimeUnit.MILLISECONDS.toDays(millis)));

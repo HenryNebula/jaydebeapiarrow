@@ -15,6 +15,7 @@ except ImportError:
 
 
 class DrillTest(IntegrationTestBase, unittest.TestCase):
+    account_table = "dfs.tmp.account"
 
     def connect(self):
 

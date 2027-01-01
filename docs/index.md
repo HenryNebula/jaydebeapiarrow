@@ -5,7 +5,7 @@
 
 A high-performance Python [DB-API 2.0](http://www.python.org/dev/peps/pep-0249/) bridge to databases using Java [JDBC](http://java.sun.com/products/jdbc/overview.html) drivers, accelerated with **Apache Arrow**.
 
-JayDeBeApiArrow converts JDBC result sets to Arrow record batches directly within the JVM, then streams them to Python via the Arrow C Data Interface - achieving up to **24x speedup** over the original jaydebeapi for large datasets.
+JayDeBeApiArrow converts JDBC result sets to Arrow record batches directly within the JVM, then streams them to Python via the Arrow C Data Interface. See the [benchmarks](benchmarks.md) for timings by driver and result format.
 
 > This is a fork of [JayDeBeApi](https://github.com/baztian/jaydebeapi).
 

@@ -65,6 +65,41 @@ class IntegrationTestBase:
         self._cleanup_tables()
         self.setUpSql()
 
+    account_table = "ACCOUNT"
+
+    def test_bulk_rows_match_small_read(self):
+        """Exercise column conversion on the same two fixture rows on every driver."""
+        query = (f"SELECT ACCOUNT_ID, ACCOUNT_NO, BALANCE, BLOCKING "
+                 f"FROM {self.account_table} WHERE ACCOUNT_NO <= 19")
+        # Repeat both keys four times and join on them. This yields 128
+        # rows and works on engines that disable Cartesian products.
+        source = "(" + " UNION ALL ".join([query] * 4) + ")"
+        bulk = (f"SELECT a.ACCOUNT_ID, a.ACCOUNT_NO, a.BALANCE, a.BLOCKING "
+                f"FROM {source} a JOIN {source} b ON a.ACCOUNT_NO = b.ACCOUNT_NO "
+                f"JOIN {source} c ON a.ACCOUNT_NO = c.ACCOUNT_NO ORDER BY a.ACCOUNT_NO")
+        with self.conn.cursor() as cursor:
+            cursor.execute(query + " ORDER BY ACCOUNT_NO")
+            first, second = cursor.fetchall()
+            expected = [first] * 64 + [second] * 64
+            cursor.execute(bulk)
+            actual = cursor.fetchall()
+            self.assertEqual(actual, expected)
+            for row, reference in zip(actual, expected):
+                self.assertEqual(tuple(map(type, row)), tuple(map(type, reference)))
+
+            if self.dbapi is jaydebeapiarrow:
+                # Force multiple small batches on the same data. Check every
+                # value after switching APIs partway through the result.
+                cursor.arrow_batch_bytes = 256
+                cursor.execute(bulk)
+                prefix = cursor.fetchmany(7)
+                table = cursor.fetch_arrow_table()
+                table.validate(full=True)
+                self.assertGreater(table.column(0).num_chunks, 1)
+                rest = list(zip(*(column.to_pylist() for column in table.columns)))
+                self.assertEqual(prefix + rest, expected)
+                self.assertIsNone(cursor.fetchone())
+
     def test_connect_url_must_be_string(self):
         """Passing a list as url should raise ProgrammingError (issue #95)."""
         with self.assertRaises(jaydebeapiarrow.ProgrammingError) as ctx:
