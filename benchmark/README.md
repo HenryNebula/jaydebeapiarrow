@@ -1,5 +1,69 @@
 # Benchmark Suite
 
+## Adaptive Arrow reader
+
+Use `reader.py` on Linux to reproduce the [adaptive reader comparison](../docs/benchmarks.md).
+It reports individual timings, medians and peak client RSS. Start in the
+repository root. Build the extension in **each** checkout and use the same
+JDK, Python environment and JDBC driver versions. The baseline is `9b3ed76`.
+Keep the script and working directory fixed when changing which checkout
+provides the library.
+
+```sh
+bash test/build.sh
+bash test/download_jdbc_drivers.sh
+uv sync --group dev --extra fast
+export READER_ROOT="$PWD"
+export CLASSPATH='test/jars/*'
+PYTHONPATH="$READER_ROOT" JAVA_TOOL_OPTIONS='-Xmx1600m -XX:ActiveProcessorCount=4' \
+    uv run --no-sync python benchmark/reader.py hsqldb --shape mixed \
+    --rows 100000 --warmups 5 --iterations 11
+```
+
+For the baseline, set `READER_ROOT` to its absolute checkout path. Repeat
+each pair of runs in reverse build order, adding `--reverse` to start with
+the Arrow API. Pool each method's measured seconds from both runs before
+taking its median. Use the higher of the two RSS peaks. Each process also
+checks all returned values and Arrow buffers outside the timed reads.
+
+| Shape | Rows | Warmups | Iterations per method |
+| --- | ---: | ---: | ---: |
+| mixed | 100,000 | 5 | 11 |
+| nullable | 100,000 | 5 | 9 |
+| wide | 100,000 | 4 | 7 |
+| mixed | 1,000,000 | 2 | 5 |
+
+Choose `hsqldb`, `sqlite`, `postgres`, `mysql`, `drill` or `trino`.
+External drivers use the integration tests' `JY_*` settings. Use disposable
+databases with permission to create and drop the generated fixture tables.
+Trino needs the memory catalog. Drill needs writable `dfs.tmp` and changes
+a join option for the current session. MySQL uses a read-only CTE.
+
+### Five million PostgreSQL tuples
+
+The prepared shape uses `BENCH_DB_*` settings from the prerequisites below.
+**Preparation replaces the benchmark_test table.** Use a dedicated test
+database and prepare it once for all clients. Run each client in its own
+process. Keep JVM defaults and unset the classpath so the PostgreSQL driver
+loads from the explicit JAR path in `compare_performance.py`.
+
+```sh
+unset CLASSPATH
+uv run --no-sync python benchmark/prepare_data.py --rows 5000000 --columns 4
+PYTHONPATH="$READER_ROOT" uv run --no-sync python benchmark/reader.py postgres \
+    --shape prepared --rows 5000000 --warmups 1 --iterations 4
+uv run --no-sync python -I benchmark/reader.py psycopg2 \
+    --shape prepared --rows 5000000 --warmups 1 --iterations 4
+```
+
+The prepared run adds a 200,000-row warmup before the full-table warmup.
+It measures `fetchall()` on fresh connections and checks the JDBC result
+against an independent ordered psycopg2 cursor after timing. Reverse the
+client order in the second round. The standalone psycopg2 control runs
+without importing the JDBC package or PyArrow.
+
+## Original PostgreSQL suite
+
 This directory contains performance benchmarks comparing different methods for fetching data from PostgreSQL through JDBC.
 
 ## Overview

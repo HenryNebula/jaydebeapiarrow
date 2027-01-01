@@ -4,14 +4,19 @@ JayDeBeApiArrow converts JDBC data types through two stages: **JDBC to Arrow** (
 
 ## Type Mapping Table
 
+Arrow fields allow NULL even when the source column is declared NOT NULL.
+Some JDBC drivers return the source constraint for columns on the unmatched
+side of an outer join. The reader checks the actual returned values.
+
 ### Numeric Types
 
 | JDBC Type | Arrow Type | Python Type | Notes |
 |---|---|---|---|
-| `INTEGER` | `Int32` | `int` | |
+| `INTEGER` | `Int32` or `Int64` | `int` | Xerial SQLite uses `Int64` because later rows can exceed the width inferred from the first value. |
 | `BIGINT` | `Int64` | `int` | |
 | `SMALLINT` | `Int16` | `int` | |
 | `TINYINT` | `Int8` | `int` | |
+| Integer types explicitly reported as unsigned | `UInt8`, `UInt16`, `UInt32`, `UInt64` | `int` | Includes Connector/J type names ending in ` UNSIGNED` |
 | `BOOLEAN` / `BIT` | `Boolean` | `bool` | |
 | `FLOAT` / `REAL` | `Float32` | `float` | |
 | `DOUBLE` | `Float64` | `float` | |
@@ -35,7 +40,7 @@ JayDeBeApiArrow converts JDBC data types through two stages: **JDBC to Arrow** (
 | JDBC Type | Arrow Type | Python Type | Notes |
 |---|---|---|---|
 | `DATE` | `Date32` | `datetime.date` | |
-| `TIME` | `Time32` | `datetime.time` | |
+| `TIME` | `Time32` | `datetime.time` | Millisecond resolution when supplied by the driver |
 | `TIME_WITH_TIMEZONE` | `Utf8` | `str` | Fallback - not natively supported by Arrow |
 | `TIMESTAMP` | `Timestamp` | `datetime.datetime` | Naive (no timezone) |
 | `TIMESTAMP_WITH_TIMEZONE` | `Timestamp(tz=UTC)` | `datetime.datetime` | Timezone-aware, UTC |
@@ -70,6 +75,15 @@ The `ExplicitTypeMapper` in `arrow-jdbc-extension.jar` inspects `ResultSetMetaDa
 
 ## Known Limitations
 
+### Timestamp limits
+
+A timestamp is stored as a signed 64-bit count of microseconds from the Unix
+epoch. A value outside that range, including PostgreSQL positive and negative
+infinity, raises `DatabaseError` during the read. Cast these fields to text
+in the query to preserve the original spelling. Arrow can still represent
+some finite dates outside Python's years 1–9999. Use the column's integer
+microseconds when those dates cannot be converted to Python objects.
+
 ### Arrow-Unsupported Types
 
 These types are **not natively supported** by the Arrow JDBC adapter. They are mapped to `VARCHAR` and returned as strings via `getString()`:
@@ -86,7 +100,10 @@ Structured types — `STRUCT`, `JAVA_OBJECT`, `DISTINCT`, `REF`, `REF_CURSOR` �
 
 ### High-Precision Decimals
 
-`DECIMAL` / `NUMERIC` columns are mapped by declared precision:
+The reader chooses a decimal width from the declared precision and scale.
+For example, a column declared as `NUMERIC(4,5)` needs five fractional places
+to preserve `0.01234`. A scale of -2 adds two integer places. The following
+limits apply after these adjustments.
 
 - Up to 38 digits: Arrow `decimal128`
 - 39 to 76 digits: Arrow `decimal256`
@@ -97,6 +114,14 @@ String-fallback columns carry `jdbc_type` / `jdbc_precision` / `jdbc_scale` fiel
 `DECIMAL` / `NUMERIC` ARRAY columns use the same fallback: element precision is not available from JDBC metadata, so elements always transfer as strings. The row fetch paths (`fetchone`, `fetchmany`, `fetchall`) restore every element to an exact `decimal.Decimal` — including values beyond decimal256 — and preserve NULL arrays and NULL elements ([#121](https://github.com/HenryNebula/jaydebeapiarrow/issues/121)). On the Arrow-native paths, decimal arrays arrive as `list<utf8>` with `jdbc_type` field metadata; `fetch_arrow_table` casts the elements back to `decimal256` when they fit within 76 digits, and `fetch_df` rebuilds `decimal.Decimal` elements ([#125](https://github.com/HenryNebula/jaydebeapiarrow/issues/125)).
 
 ### Driver-Specific Quirks
+
+#### Trino
+
+Trino exposes arrays as `array(type)`. The reader uses boxed JDBC values
+for arrays of signed integers, real and double values, booleans, varchar,
+varbinary, dates and decimals. This preserves empty lists, NULL arrays and
+NULL elements even when the driver lacks a nested result set. The scope is
+one-dimensional arrays with these element types.
 
 #### SQLite
 

@@ -33,12 +33,19 @@ Or with uv:
 uv add JayDeBeApiArrow
 ```
 
-Or install from source:
+Install the optional `fast` extra for bulk NumPy conversion of Python rows.
+
+```bash
+pip install 'JayDeBeApiArrow[fast]'
+```
+
+To build from source, run the following commands.
 
 ```bash
 git clone https://github.com/HenryNebula/jaydebeapiArrow.git
 cd jaydebeapiArrow
-pip install -e .
+bash test/build.sh
+pip install -e '.[fast]'
 ```
 
 ## Usage
@@ -126,7 +133,9 @@ In theory *every database with a suitable JDBC driver should work*. It is confir
 
 ## Testing
 
-Integration tests are located in `test/`. Tests run via [pytest](https://docs.pytest.org/) and cover all supported databases: SQLite (in-memory), HSQLDB, PostgreSQL, MySQL, MSSQL, Oracle, DB2, Trino, and Apache Drill.
+The [pytest](https://docs.pytest.org/) integration suites in `test/` cover SQLite
+(in-memory), HSQLDB, PostgreSQL, MySQL, MSSQL, Oracle, DB2, Trino and Apache Drill.
+The [benchmark report](docs/benchmarks.md) identifies which drivers were timed.
 
 ### Build JARs and download drivers
 
@@ -138,7 +147,7 @@ uv run bash test/download_jdbc_drivers.sh # Download JDBC drivers
 ### Run tests
 
 ```bash
-CLASSPATH="test/jars/*:test/mock-jars/*" uv run pytest test/test_mock.py test/test_infrastructure.py -v   # Mock + infrastructure
+CLASSPATH="test/jars/*:test/mock-jars/*" uv run pytest test/test_mock.py test/test_infrastructure.py test/test_batch_rows.py -v   # Mock + infrastructure
 CLASSPATH="test/jars/*" uv run pytest test/test_hsqldb.py -v                                                # HSQLDB
 CLASSPATH="test/jars/*" uv run pytest test/test_sqlite.py::SqliteXerialTest -v                              # SQLite JDBC
 CLASSPATH="test/jars/*" uv run pytest test/ -v --tb=short                                                  # All tests
@@ -175,20 +184,16 @@ Database connection defaults (overridable via environment variables):
 
 ## Benchmarks
 
-This approach was inspired by [Uwe Korn's work on pyarrow.jvm](https://uwekorn.com/2019/11/17/fast-jdbc-access-in-python-using-pyarrow-jvm.html) (Apache Drill) and [Razvi Noorul's Trino benchmarks](https://medium.com/@noorulrazvi/trino-jdbc-access-in-python-using-pyarrow-jvm-d1b75fe039ee), both demonstrating 100x+ speedups by using Arrow to bypass JPype's row-by-row serialization.
+The [shared JDBC reader](docs/usage.md#bulk-reads-across-jdbc-drivers) adapts batch sizes
+to the result set and converts common columns in bulk. It uses the same DB-API calls
+on every JDBC driver. The optional `fast` extra adds NumPy for tuple conversion.
 
-Our benchmarks (local PostgreSQL, 5M rows, 4 columns) show a **23.7x speedup** over plain jaydebeapi using the Native Arrow API. The difference in multiplier vs the referenced posts is due to methodology: they tested against distributed query engines (Drill, Trino) over network connections with higher per-row JDBC overhead. PostgreSQL's JDBC driver is fast at row retrieval, so the baseline is lower. The absolute Arrow throughput is comparable across all three.
+See the [current measurements](docs/benchmarks.md) and [reproduction guide](benchmark/README.md)
+for the comparison against the previous Arrow reader and psycopg2.
 
-The reading path uses the Arrow **C Data Interface** (`Data.exportVectorSchemaRoot` → `pa.RecordBatch._import_from_c`), which bypasses `pyarrow.jvm` entirely. This brings the Native Arrow API to within **6% of psycopg2**, a native C driver.
-
-| Method | 5M rows | Throughput | vs jaydebeapi |
-|---|---|---|---|
-| jaydebeapi (baseline) | 180.1s | 28K rows/s | — |
-| Drop-in replacement | 26.5s | 189K rows/s | 6.8x |
-| Native Arrow API (C Data Interface) | 7.6s | 658K rows/s | **23.7x** |
-| Psycopg2 (native driver) | 7.2s | 694K rows/s | 25.0x |
-
-See `benchmark/` for scripts to reproduce these results.
+Earlier work by [Uwe Korn on Apache Drill](https://uwekorn.com/2019/11/17/fast-jdbc-access-in-python-using-pyarrow-jvm.html)
+and [Razvi Noorul on Trino](https://medium.com/@noorulrazvi/trino-jdbc-access-in-python-using-pyarrow-jvm-d1b75fe039ee)
+inspired this approach.
 
 ## Contributing
 
